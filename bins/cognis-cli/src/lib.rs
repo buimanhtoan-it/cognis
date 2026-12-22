@@ -423,7 +423,7 @@ fn cmd_bootstrap(repo_root: &Path, args: &BootstrapArgs) -> cognis_core::Result<
             exit_code: 0,
             health,
         };
-        print_json(&payload)?;
+        print_json(&payload)
     } else {
         println!("bootstrap: init");
         for line in &init_report.actions {
@@ -434,8 +434,8 @@ fn cmd_bootstrap(repo_root: &Path, args: &BootstrapArgs) -> cognis_core::Result<
         for (name, check) in &health.checks {
             println!("  [{}] {}: {}", check.status.as_str(), name, check.message);
         }
+        Ok(ExitCode::SUCCESS)
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 // ---------------------------------------------------------------------------

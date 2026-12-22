@@ -77,10 +77,12 @@ def main():
         shutil.copy(Path(__file__).with_name('native_mcp_probe.cjs'), probe / 'run.cjs')
         try:
             launch = [args.code, str(ws), *profile_args, '--new-window', '--disable-updates', '--disable-telemetry', '--skip-welcome', '--skip-release-notes', '--disable-workspace-trust', '--extensionDevelopmentPath=' + str(probe), '--extensionTestsPath=' + str(probe / 'run.cjs')]
+            result = root / 'native-result.json'
             for phase in ('fresh', 'reopen'):
+                result.unlink(missing_ok=True)
                 subprocess.run(launch, env={**env, 'NATIVE_REOPEN': '1' if phase == 'reopen' else '0'}, check=True, timeout=210)
-                result = root / 'native-result.json'
-                if not json.loads(result.read_text()).get('passed'):
+                report = json.loads(result.read_text())
+                if not report.get('passed') or report.get('reopen') is not (phase == 'reopen'):
                     raise RuntimeError(f'Native invocation failed: {phase}')
                 shutil.copy(result, root / f'{phase}.json')
                 print(phase, result.read_text(), flush=True)

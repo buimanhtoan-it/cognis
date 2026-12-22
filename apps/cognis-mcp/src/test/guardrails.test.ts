@@ -2,15 +2,92 @@
  * Unit tests for Cognis real-time complexity & change-impact guardrails
  * (`apps/cognis-mcp/src/guardrails.ts`).
  */
-import "./testHarness";
+import { resetHarness } from "./testHarness";
 
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { TextDocument } from "vscode";
 import test from "node:test";
 import {
   analyzeSourceLocally,
+  CognisGuardrailController,
   formatGuardrailDiagnostic,
   parsePatchImpactMcpResult,
 } from "../guardrails";
+
+function documentStub(file: string, units = 20, lineCount = 1) {
+  const stub = {
+    uri: { scheme: "file", fsPath: file, toString: () => `file:${file}` },
+    languageId: "typescript", lineCount, version: 1, isClosed: false, reads: 0,
+    positionAt: (n: number) => Math.min(n, units), offsetAt: (p: number) => p,
+    getText() { this.reads++; return `// version ${this.version}`; },
+  };
+  return { state: stub, doc: stub as unknown as TextDocument };
+}
+
+test("default saves don't invoke MCP; oversized documents are rejected before copying text", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cognis-guardrail-size-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, ".cognis"));
+  fs.writeFileSync(path.join(root, ".cognis", "config.yaml"), "");
+  resetHarness(root);
+  const controller = new CognisGuardrailController(async () => assert.fail("unexpected MCP call"));
+  t.after(() => controller.dispose());
+  const file = path.join(root, "example.ts");
+  const ordinary = documentStub(file);
+  await controller.analyzeDocumentWithMcp(ordinary.doc);
+  assert.equal(ordinary.state.reads, 0);
+  resetHarness(root, { config: { cognis: { "guardrails.analyzeOnSave": true } } });
+  for (const oversized of [documentStub(file, 262145), documentStub(file, 10000, 5001)]) {
+    assert.deepEqual(controller.provideCodeLenses(oversized.doc), []);
+    await controller.analyzeDocumentWithMcp(oversized.doc);
+    assert.equal(oversized.state.reads, 0);
+  }
+});
+
+test("rapid saves retain just the latest pending version and never publish a stale result", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cognis-guardrail-saves-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, ".cognis"));
+  fs.writeFileSync(path.join(root, ".cognis", "config.yaml"), "");
+  resetHarness(root, { config: { cognis: { "guardrails.analyzeOnSave": true } } });
+  const { doc, state } = documentStub(path.join(root, "a.ts"));
+  const requests: unknown[] = [];
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const controller = new CognisGuardrailController(async (_repo, _tool, args) => {
+    requests.push(args.new_content);
+    await blocked;
+    return { ok: true, result: {}, durationMs: 1 };
+  });
+  t.after(() => controller.dispose());
+  let publications = 0;
+  controller.onDidChangeCodeLenses(() => { publications++; });
+  const completion = controller.analyzeDocumentWithMcp(doc);
+  for (let version = 2; version <= 20; version++) {
+    state.version = version;
+    await controller.analyzeDocumentWithMcp(doc);
+  }
+  assert.equal(state.reads, 1);
+  release();
+  await completion;
+  assert.deepEqual(requests, ["// version 1", "// version 20"]);
+  assert.equal(publications, 1);
+});
+
+test("guardrail cache evicts old documents", (t) => {
+  resetHarness(os.tmpdir());
+  const controller = new CognisGuardrailController();
+  t.after(() => controller.dispose());
+  const docs = Array.from({ length: 13 }, (_, i) => documentStub(`file${i}.ts`));
+  for (const { doc } of docs) controller.provideCodeLenses(doc);
+  controller.provideCodeLenses(docs[12].doc);
+  controller.provideCodeLenses(docs[0].doc);
+  assert.equal(docs[12].state.reads, 1);
+  assert.equal(docs[0].state.reads, 2);
+});
 
 test("analyzeSourceLocally detects O(n^2) nested loops and OPT-001 linear search in loop", () => {
   const tsSource = `

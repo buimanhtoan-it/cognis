@@ -7,6 +7,7 @@ import {
   getWorkspaceMcpConfigPath,
 } from "./mcpConfigPaths";
 import { envMatchesRepo } from "./mcpEnv";
+import { hostBlock, serverKey, serverMap } from "./mcpHostDocument";
 import { deriveMcpServerName, isCognisMcpServerName } from "./mcpServerName";
 import type { McpServerBlock } from "./types";
 
@@ -109,10 +110,8 @@ export interface MigrateOptions {
  * serialize rather than racing on the same backups/temp files. */
 const migrationLocks = new Set<string>();
 
-function toServerMap(
-  cfg: Record<string, unknown>
-): Record<string, McpServerBlock> {
-  return (cfg.mcpServers as Record<string, McpServerBlock> | undefined) ?? {};
+function toServerMap(cfg: Record<string, unknown>, host: string): Record<string, McpServerBlock> {
+  return serverMap(cfg, serverKey(host));
 }
 
 /**
@@ -160,7 +159,7 @@ export function planGlobalEntryToWorkspaceMigration(
   const destinationExists = fs.existsSync(destinationPath);
   const serverNames = sourceExists
     ? findRepoCognisEntries(
-        toServerMap(readJsonFile(sourcePath)),
+        toServerMap(readJsonFile(sourcePath), host),
         repoRoot,
         canonicalServerName
       )
@@ -318,17 +317,21 @@ export function migrateGlobalEntryToWorkspace(
 
     // Step 3: parse/validate both files (readJsonFile throws on malformed JSON).
     const sourceCfg = readJsonFile(plan.sourcePath);
-    const sourceServers = toServerMap(sourceCfg);
+    const sourceServers = toServerMap(sourceCfg, plan.host);
     const destExistedBefore = fs.existsSync(plan.destinationPath);
     const destCfg = readJsonFile(plan.destinationPath);
-    const destServers = toServerMap(destCfg);
+    const destServers = toServerMap(destCfg, plan.host);
 
     // Step 4: merge only the matched Cognis entry/entries into the destination,
     // preserving every existing (non-Cognis and unrelated) key.
+    const replaceable = findRepoCognisEntries(destServers, repoRoot, plan.canonicalServerName);
     for (const name of plan.serverNames) {
-      destServers[name] = sourceServers[name];
+      if (Object.prototype.hasOwnProperty.call(destServers, name) && !replaceable.includes(name)) {
+        throw new Error(`Destination MCP server name already in use: ${name}`);
+      }
+      destServers[name] = hostBlock(plan.host, sourceServers[name]);
     }
-    destCfg.mcpServers = destServers;
+    destCfg[serverKey(plan.host)] = destServers;
     if (!destExistedBefore) {
       created.add(plan.destinationPath);
     }
@@ -340,7 +343,7 @@ export function migrateGlobalEntryToWorkspace(
     // Step 5: verify the destination is host-visible and each moved entry's
     // repo env matches this repository (never trust the write blindly).
     const verifyCfg = readJsonFile(plan.destinationPath);
-    const verifyServers = toServerMap(verifyCfg);
+    const verifyServers = toServerMap(verifyCfg, plan.host);
     for (const name of plan.serverNames) {
       const block = verifyServers[name];
       if (!block) {
@@ -367,13 +370,13 @@ export function migrateGlobalEntryToWorkspace(
         removedAny = true;
       }
     }
-    sourceCfg.mcpServers = sourceServers;
+    sourceCfg[serverKey(plan.host)] = sourceServers;
     writeJsonFile(plan.sourcePath, sourceCfg);
     outcome.removedFromSource = removedAny;
     fault("removedSource");
 
     // Verify the source no longer advertises the moved entries.
-    const sourceVerify = toServerMap(readJsonFile(plan.sourcePath));
+    const sourceVerify = toServerMap(readJsonFile(plan.sourcePath), plan.host);
     for (const name of plan.serverNames) {
       if (name in sourceVerify) {
         throw new Error(

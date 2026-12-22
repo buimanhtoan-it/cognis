@@ -11,6 +11,11 @@ import test from "node:test";
 import { resetHarness } from "./testHarness";
 import {
   enableMcpForWorkspace,
+  disableMcpForWorkspace,
+  writeHttpMcpConfig,
+  hasLegacyVSCodeEntry,
+  mcpServerNameForRepo,
+  writeJsonFile,
   hasExpectedMcpConfigForRepo,
   isCognisMcpServerName,
   COGNIS_MANAGED_BY,
@@ -20,6 +25,40 @@ import {
 } from "../mcpConfig";
 import { ALL_MCP_TOOLS } from "../contract";
 import { isHttpServerBlock, isThinProxyServerBlock } from "../mcpServer";
+
+test("VS Code auto: repair the Marketplace entry, keep foreign entries and inputs through HTTP and disconnect", async () => {
+  const repo = mkRepo("vscode");
+  try {
+    resetHarness(repo, { appName: "Visual Studio Code", config: { cognis: { mcpHost: "auto" } } });
+    const name = mcpServerNameForRepo(repo);
+    const file = path.join(repo, ".vscode", "mcp.json");
+    const other = { command: "custom", env: {} };
+    const owned = { command: "old", env: { COGNIS_MANAGED_BY: "cognis-mcp", COGNIS_MANAGED_WORKSPACE: managedWorkspaceKey(repo) } };
+    const otherRepo = { ...owned, env: { ...owned.env, COGNIS_MANAGED_WORKSPACE: "another-workspace" } };
+    const legacy = { foreign: other, "cognis-another": otherRepo };
+    const inputs = [{ id: "token", type: "promptString" }];
+    const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+    writeJsonFile(file, { inputs, servers: { keep: other }, mcpServers: { ...legacy, [name]: owned } });
+    assert.equal(await hasExpectedMcpConfigForRepo(repo), false);
+    assert.equal(hasLegacyVSCodeEntry(repo), true);
+    await enableMcpForWorkspace(repo);
+    const first = read();
+    assert.equal(first.servers[name].type, "stdio");
+    assert.deepEqual(first.servers.keep, other);
+    assert.deepEqual(first.inputs, inputs);
+    assert.deepEqual(first.mcpServers, legacy);
+    assert.equal(await hasExpectedMcpConfigForRepo(repo), true);
+    await enableMcpForWorkspace(repo);
+    assert.deepEqual(read(), first);
+    assert.equal(writeHttpMcpConfig(repo, "http://127.0.0.1:12345/mcp", { force: true }).written, true);
+    assert.equal(read().servers[name].type, "http");
+    assert.equal((await disableMcpForWorkspace(repo)).removed, true);
+    assert.deepEqual(read(), { inputs, servers: { keep: other }, mcpServers: legacy });
+    writeJsonFile(file, { servers: { [name]: other }, mcpServers: { [name]: owned } });
+    await assert.rejects(enableMcpForWorkspace(repo), /already in use/);
+    assert.deepEqual(read(), { servers: { [name]: other }, mcpServers: { [name]: owned } });
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
 
 function generatedWarmPolicy(configPath: string): string | undefined {
   const config = JSON.parse(fs.readFileSync(configPath, "utf8")) as {

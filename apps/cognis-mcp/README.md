@@ -1,84 +1,25 @@
-# Cognis — AI Complexity, Optimization & Blast-Radius Guardrails
+# Cognis for VS Code and Cursor
 
-**Cognis** equips VS Code, Cursor, and MCP-compatible AI agents (Antigravity, Cursor Agent, GitHub Copilot, Claude Code, Kiro) with **real-time algorithmic complexity analysis**, **optimization prescriptions (`OPT-001..007`)**, **loop-amplified blast-radius guardrails (`CSIA`)**, and **graph-diffusion code retrieval (`CSAR`)** — powered by a single local Rust binary.
+Find code and review changes with a local Rust index. Cognis exposes 12 read-only MCP tools to your agent and shows local complexity hints in the editor. No external database service is needed.
 
----
+## First use
 
-## What You Get in the Editor
+1. In VS Code, install [Cognis MCP](https://marketplace.visualstudio.com/items?itemName=ToanBui.cognis-mcp) from Extensions (ID: `ToanBui.cognis-mcp`). In Cursor, if your gallery does not list it, use the VSIX from [Cognis Releases](https://github.com/buimanhtoan-it/cognis/releases) via **Extensions → … → Install from VSIX…**.
+2. Open a repository folder and click **Start Cognis** in the Cognis sidebar. This installs a missing engine, attempts to download the local semantic model, builds the workspace index, starts live indexing and connects MCP. Repeated clicks share the same in-progress Start operation.
+3. In VS Code, run **MCP: List Servers**, select the Cognis entry and choose **Start** if needed. Review any trust prompt from the editor. In Cursor, check **Settings → MCP**. Ask your agent to look up a known function using `symbol_lookup`, then request callers using `dependency_trace` with `direction: "in"`. No JSON edits are needed.
 
-1. **Live Big-O CodeLens** — Inline `Cognis: O(n^2) · space O(1) · 1 optimization` badges above functions and methods, click-wired to inspect full complexity and optimization prescriptions.
-2. **Real-Time Guardrail Diagnostics** — Automatic **Problems** panel warnings when a saved change introduces quadratic loops (`OPT-001`), N+1 sequential `await` calls (`OPT-002`), quadratic string copies (`OPT-003`), loop-invariant `.sort()`/regex (`OPT-004`), multi-pass allocations (`OPT-005`), unmemoized exponential recursion (`OPT-006`), unbounded queries (`OPT-007`), or high `CSIA` caller blast radius.
-3. **One-Click Workspace & MCP Setup** — Downloads the checksum-verified `cognis` Rust engine + `bge-small-en-v1.5` semantic model, builds `.cognis/uckg.db`, starts incremental `indexd` sync, and writes workspace MCP config (`.cursor/mcp.json`, `.vscode/mcp.json`, `.kiro/settings/mcp.json`) without clobbering your other MCP servers.
-4. **Interactive MCP Inspector ("Try MCP Tools")** — Test all **12 Cognis MCP tools** directly inside the Cognis sidebar panel (Advanced view).
+The download must match the extension version. For an unpublished build set `cognis.binaryPath` to the matching local binary. Release assets are checksum-verified before replacement. If model assets are missing, lexical search and graph navigation can still work; a lexical hit is not evidence that semantic search is ready.
 
----
+## Editor controls
 
-## Quick Start
+- **Start / Pause / Resume:** manage the current workspace from the sidebar. Opening a new folder does not automatically install an engine for it.
+- **Local hints:** `cognis.guardrails.enabled` and `cognis.guardrails.codeLens` default to `true`. Files over 5,000 lines or 262,144 UTF-16 code units skip live guardrails; this does not change indexer limits.
+- **Deep analysis:** `cognis.guardrails.analyzeOnSave` defaults to `false`. Opt in to run MCP patch-impact analysis on save. Rapid saves retain only the latest pending version; they do not queue an analysis for every keystroke.
+- **MCP:** `cognis.mcpConfigScope` defaults to `workspace`; `cognis.mcpStdioMode` defaults to `proxy`. Clients for one repository can reuse a query owner. The live indexer is a separate process with its own model. `cognis.mcpWarmSemanticOnStartup` defaults to `false` for generated MCP configs.
+- **Troubleshooting:** open **Cognis: Show Activity Log** or **Cognis: Show Diagnostics Log**. Enable `cognis.advancedMode` for detailed controls. Do not choose **Remove Everything** to troubleshoot a stale result: it removes local state, not just a running process.
 
-1. Open the **Cognis** icon in the Activity Bar.
-2. Click **Install engine** (or point `cognis.binaryPath` at a local `cognis` binary built from source).
-3. Open a repository folder and click **Set up workspace** (or run **Cognis: Set Up Workspace** from the Command Palette).
-4. Reload your MCP host / agent session once so it picks up the **12 Cognis MCP tools**.
+## What an agent can do
 
----
+Use `retrieve_context_capsule` for a ranked starting point, `resolve_symbols` for indexed records, and `analyze_patch_impact` for an unsaved change. Excerpts may be truncated. Complexity and blast-radius estimates depend on the indexed code; confirm recommendations with source and tests. Indexing and inference run locally, but an MCP client may forward retrieved text to a remote model.
 
-## All 12 MCP Tools Exposed to Your AI Agent
-
-### Real-Time Guardrail & Optimization Tools
-- **`analyze_patch_impact`** — Speculative Shadow AST + CSIA blast-radius evaluation on unsaved code (`new_content` or `file_edits`), returning Big-O deltas, `OPT-001..007` findings, broken call sites, affected entrypoints, and minimal covering tests in milliseconds.
-- **`inspect_symbol_complexity`** — Intra- and inter-procedural time/space Big-O, loop/recursion depth, and optimization advisories for any symbol.
-- **`trace_blast_radius`** — Loop-amplified reverse Personalized PageRank (`CSIA`) ranking impacted callers, entrypoints, and tests.
-- **`suggest_optimal_refactor`** — Concrete `OPT-001..007` optimization prescriptions grounded in existing utilities/helpers in your repository.
-
-### Graph-Diffusion & Retrieval Tools
-- **`diffuse_context`** — Flagship CSAR forward-push spreading-activation retrieval recovering full on-path call flow in one round trip.
-- **`retrieve_context_capsule`** — Token-budgeted Context Capsule for bugfixes, features, and explanations.
-- **`discover_symbols`** — Hybrid FTS5 lexical + ONNX semantic search fused via Reciprocal Rank Fusion (RRF).
-- **`symbol_lookup`** — Resolve one symbol by ID, qualified name, or fuzzy name.
-- **`symbol_search`** — Fast SQLite FTS5 lexical symbol search.
-- **`semantic_search`** — Local `bge-small-en-v1.5` vector similarity search.
-- **`resolve_symbols`** — Batch-hydrate up to 50 symbol IDs into full source records.
-- **`dependency_trace`** — Walk callers (`in`), callees (`out`), or `both` across the call graph.
-
-Plus live MCP resource: **`cognis://live/guardrails`**.
-
----
-
-## Supported Languages
-
-- **Code (10 languages via Tree-sitter):** TypeScript / JavaScript / TSX, Python, Go, C#, Java, Rust, C, C++, Ruby, PHP
-- **Structured Artifacts (5 formats):** YAML, TOML, SQL, HTML, Markdown
-
----
-
-## Key Extension Settings
-
-| Setting | Default | Description |
-| --- | --- | --- |
-| `cognis.guardrails.enabled` | `true` | Enable real-time complexity, `OPT-001..007`, and blast-radius guardrails in the editor |
-| `cognis.guardrails.codeLens` | `true` | Show live Big-O complexity and optimization count CodeLens above functions/methods |
-| `cognis.guardrails.analyzeOnSave` | `true` | Automatically run `analyze_patch_impact` when supported source files are saved |
-| `cognis.mcpHost` | `"auto"` | Target MCP host config (`auto`, `cursor`, `vscode`, `kiro`, `claude`) |
-| `cognis.mcpConfigScope` | `"workspace"` | Write workspace-local MCP config (`workspace`) or user-level config (`global`) |
-| `cognis.mcpStdioMode` | `"proxy"` | Use lightweight thin stdio proxy (`proxy`) to deduplicate heavy repository daemons |
-| `cognis.mcpWarmSemanticOnStartup` | `false` | Lazy-load (`false`) vs eager-load (`true`) the local ONNX semantic model |
-| `cognis.binaryPath` | `""` | Optional explicit path to a custom `cognis` binary |
-
----
-
-## Commands
-
-| Command | Purpose |
-| --- | --- |
-| **Cognis: Set Up Workspace** | Initialize `.cognis/`, build the index, start live sync, and wire MCP config |
-| **Cognis: Analyze Current File Complexity & Impact** | Run `analyze_patch_impact` on the active editor buffer (including unsaved edits) |
-| **Cognis: Rebuild Index** | Perform a full cold re-index of the workspace |
-| **Cognis: Troubleshoot & Repair** | Check health, repair MCP wiring, and restart stalled sync daemons |
-| **Cognis: Show Diagnostics Log** | Open structured extension diagnostics (`diagnostics.jsonl`) |
-| **Cognis: Remove Everything (Prepare for Uninstall)** | Stop daemons, clean `.cognis/`, remove Cognis MCP entries, and delete managed binaries |
-
----
-
-## Privacy & License
-
-100% local execution — your source code, `.cognis/uckg.db` graph, and ONNX embeddings never leave your machine. Released under the [Apache-2.0 License](LICENSE.txt).
+[Setup and troubleshooting](https://github.com/buimanhtoan-it/cognis/blob/main/docs/install.md) · [MCP configuration and all tools](https://github.com/buimanhtoan-it/cognis/blob/main/docs/mcp-client-config.md) · [Measured performance and memory limits](https://github.com/buimanhtoan-it/cognis/blob/main/docs/performance.md) · [Apache-2.0 license](LICENSE.txt)

@@ -67,6 +67,7 @@ export interface McpConfigPayload {
 }
 
 export interface McpServerBlock {
+  type?: "stdio" | "http";
   command: string;
   args?: string[];
   env: Record<string, string>;

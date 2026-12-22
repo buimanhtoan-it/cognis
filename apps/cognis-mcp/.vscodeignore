@@ -4,6 +4,7 @@ src/**
 out/test/**
 out/test-host/**
 out/test-host-large/**
+out/sim/**
 .gitignore
 tsconfig.json
 *.vsix

@@ -1,6 +1,6 @@
 # Cognis Documentation
 
-User, operator, and contributor reference for **Cognis `v0.1.0`**.
+User, operator, and contributor reference for the current Cognis source tree. For a published binary, read the docs at its matching Git tag.
 
 ## Getting Started
 
@@ -29,7 +29,7 @@ User, operator, and contributor reference for **Cognis `v0.1.0`**.
 
 | Document | Purpose |
 | --- | --- |
-| [performance.md](performance.md) | Latency budgets (`< 10 ms` Shadow AST, CSIA/CSAR benchmarks), caching, and profiling |
+| [performance.md](performance.md) | Measured release latency, editor and backend memory, staging limits and reproducible four-client benchmark |
 | [security.md](security.md) | Threat model, untrusted-content markers, secret redaction, MCP concurrency/timeout limits, loopback isolation, and hashed audit log |
 | [observability.md](observability.md) | Extension diagnostics trace (`diagnostics.jsonl`), capability handshake, metrics, and `.cognis/audit.log` |
 | [e2e-testing.md](e2e-testing.md) | Cross-process E2E tests, JSON contract parity, and full-stack VS Code host testing |

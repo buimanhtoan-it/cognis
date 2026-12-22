@@ -209,10 +209,11 @@ export function managedBinaryPath(): string | undefined {
   // Test / bring-your-own override: an explicit prebuilt binary path (env or
   // setting) wins, so a harness can drive the real engine binary without the
   // download/install dance, and power users can point at their own build.
-  const override = binaryPathOverride();
-  if (override) {
-    return override;
-  }
+  return binaryPathOverride() || ownedBinaryPath();
+}
+
+/** An invocation override is never an installation or replacement destination. */
+function ownedBinaryPath(): string | undefined {
   const dir = managedBinDir();
   if (!dir) {
     return undefined;
@@ -340,14 +341,83 @@ export interface BinaryFetchDeps {
   download: (url: string) => Promise<DownloadResponse>;
 }
 
-/** Default downloader: global fetch (follows GitHub's redirect to storage). */
-async function defaultDownload(url: string): Promise<DownloadResponse> {
+/** Publish only a verified file; network bodies are consumed with disk backpressure. */
+export async function installReleaseAsset(options: {
+  url: string;
+  dest: string;
+  token: vscode.CancellationToken;
+  download?: BinaryFetchDeps["download"];
+  fetchError(status: number, url: string): Error;
+  checksumError(): Error;
+  publish(tmp: string): void;
+}): Promise<number> {
+  const { url, dest, token } = options;
+  const abort = new AbortController();
+  const subscription = token.onCancellationRequested(() => abort.abort());
+  const checkCancelled = () => {
+    if (abort.signal.aborted || token.isCancellationRequested) throw new Error("Install cancelled.");
+  };
+  async function* chunks(target: string): AsyncGenerator<Uint8Array> {
+    checkCancelled();
+    if (options.download) {
+      const result = await options.download(target);
+      if (!result.ok) throw options.fetchError(result.status, target);
+      yield result.body;
+      return;
+    }
+    const res = await fetch(target, { redirect: "follow", signal: abort.signal }).catch(() => {
+      checkCancelled();
+      throw options.fetchError(0, target);
+    });
+    if (!res.ok || !res.body) {
+      await res.body?.cancel();
+      throw options.fetchError(res.status, target);
+    }
+    const reader = res.body.getReader();
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) return;
+        yield chunk.value;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const tmp = `${dest}.${crypto.randomUUID()}.download`;
+  let ownsTemp = false;
   try {
-    const res = await fetch(url, { redirect: "follow" });
-    const body = Buffer.from(await res.arrayBuffer());
-    return { ok: res.ok, status: res.status, body };
-  } catch {
-    return { ok: false, status: 0, body: Buffer.alloc(0) };
+    let sidecar = "";
+    for await (const bytes of chunks(`${url}.sha256`)) {
+      if (sidecar.length + bytes.length > 16384) throw options.checksumError();
+      sidecar += Buffer.from(bytes).toString("latin1");
+    }
+    const expected = parseSha256Sidecar(sidecar);
+    if (!expected) throw options.checksumError();
+    await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+    const file = await fs.promises.open(tmp, "wx", 0o600);
+    ownsTemp = true;
+    const hash = crypto.createHash("sha256");
+    let length = 0;
+    try {
+      for await (const bytes of chunks(url)) {
+        checkCancelled();
+        await file.writeFile(bytes);
+        hash.update(bytes);
+        length += bytes.length;
+      }
+    } finally {
+      await file.close();
+    }
+    checkCancelled();
+    if (hash.digest("hex") !== expected) throw options.checksumError();
+    options.publish(tmp);
+    ownsTemp = false;
+    return length;
+  } finally {
+    abort.abort();
+    subscription.dispose();
+    if (ownsTemp) await fs.promises.rm(tmp, { force: true });
   }
 }
 
@@ -374,7 +444,6 @@ export async function installManagedBinary(
   token: vscode.CancellationToken,
   deps?: Partial<BinaryFetchDeps>
 ): Promise<BinaryInstallOutcome> {
-  const download = deps?.download ?? defaultDownload;
   const channel = getOutputChannel();
   const timings: Array<{ phase: string; ms: number }> = [];
   const phase = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
@@ -402,7 +471,7 @@ export async function installManagedBinary(
     );
   }
   const binDir = managedBinDir();
-  const destPath = managedBinaryPath();
+  const destPath = ownedBinaryPath();
   if (!binDir || !destPath) {
     throw new BinaryInstallError(
       "Cognis storage is not ready yet. Reload the window and try again."
@@ -415,61 +484,26 @@ export async function installManagedBinary(
     vscode.workspace.getConfiguration("cognis").get<string>("binaryDownloadBaseUrl", "")
   );
   const binaryUrl = assetDownloadUrl(baseUrl, binaryAssetName(triple));
-  const checksumUrl = assetDownloadUrl(baseUrl, checksumAssetName(triple));
+  progress.report({ message: `Downloading and verifying the Cognis engine for ${triple}…` });
+  const bytes = await phase("download and verify binary", () => installReleaseAsset({
+    url: binaryUrl, dest: destPath, token, download: deps?.download,
+    fetchError: status => classifyBinaryFetchFailure(status, triple, version),
+    checksumError: () => new BinaryInstallError("The downloaded Cognis engine binary failed its checksum verification and was not installed."),
+    publish: tmp => {
+      sweepStaleOldBinaries(binDir);
+      if (process.platform !== "win32") fs.chmodSync(tmp, 0o755);
+      swapBinaryIntoPlace(tmp, destPath);
+    },
+  }));
+  const marker = versionMarkerPath();
+  if (marker) fs.writeFileSync(marker, version, "utf8");
 
-  if (token.isCancellationRequested) {
-    throw new BinaryInstallError("Install cancelled.");
-  }
-
-  progress.report({ message: `Downloading the Cognis engine for ${triple}…` });
-  const binResp = await phase("download binary", () => download(binaryUrl));
-  if (!binResp.ok) {
-    throw classifyBinaryFetchFailure(binResp.status, triple, version);
-  }
-
-  if (token.isCancellationRequested) {
-    throw new BinaryInstallError("Install cancelled.");
-  }
-
-  progress.report({ message: "Verifying the download…" });
-  const sumResp = await phase("download checksum", () => download(checksumUrl));
-  if (!sumResp.ok) {
-    throw classifyBinaryFetchFailure(sumResp.status, triple, version);
-  }
-
-  const check = verifyDownloadedBinary(binResp.body, sumResp.body.toString("utf8"));
-  if (!check.ok) {
-    channel.appendLine(
-      `[binary] checksum mismatch: expected=${check.expected ?? "<none>"} actual=${check.actual}`
-    );
-    throw new BinaryInstallError(
-      "The downloaded Cognis engine binary failed its checksum verification and was not installed. " +
-        "This can mean a corrupted or tampered download — try Install backend again, and if it persists, report it."
-    );
-  }
-
-  await phase("write binary", async () => {
-    fs.mkdirSync(binDir, { recursive: true });
-    // Sweep any leftover *.old-* from a previous in-use swap (best effort).
-    sweepStaleOldBinaries(binDir);
-    const tmp = `${destPath}.download`;
-    fs.writeFileSync(tmp, binResp.body);
-    if (process.platform !== "win32") {
-      fs.chmodSync(tmp, 0o755);
-    }
-    swapBinaryIntoPlace(tmp, destPath);
-    const marker = versionMarkerPath();
-    if (marker) {
-      fs.writeFileSync(marker, version, "utf8");
-    }
-  });
-
-  channel.appendLine(`[binary] installed ${triple} v${version} (${binResp.body.length} bytes) → ${destPath}`);
+  channel.appendLine(`[binary] installed ${triple} v${version} (${bytes} bytes) → ${destPath}`);
   return {
     triple,
     path: destPath,
     version,
-    bytes: binResp.body.length,
+    bytes,
     timings,
   };
 }

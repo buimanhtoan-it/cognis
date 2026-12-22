@@ -4,6 +4,7 @@ import { isLiveIndexing } from "./indexd";
 import {
   enableMcpForWorkspace,
   getMcpConfigMatchForRepo,
+  hasLegacyVSCodeEntry,
   hasExpectedMcpConfigForRepo,
   isHttpMcpConfiguredForRepo,
   isLiveSharedHttpAllowed,
@@ -58,7 +59,7 @@ async function maybeEnableMcp(
   // in place (including newly-required Kiro autoApprove entries) without asking
   // the user to approve the same MCP write again. The prompt below remains for
   // the first Cognis entry only.
-  if (getMcpConfigMatchForRepo(repoRoot)) {
+  if (getMcpConfigMatchForRepo(repoRoot) || hasLegacyVSCodeEntry(repoRoot)) {
     const { configPath } = await enableMcpForWorkspace(repoRoot);
     setMcpEnabled(repoRoot, true);
     getOutputChannel().appendLine(

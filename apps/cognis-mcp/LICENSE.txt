@@ -4,7 +4,7 @@ http://www.apache.org/licenses/
 
 The Cognis VS Code / Cursor extension is part of the Cognis work and is
 licensed under the Apache License, Version 2.0. The complete license text is
-available in the repository root LICENSE file and at:
+included in the VSIX as out/LICENSE, in the repository root LICENSE, and at:
 
     https://www.apache.org/licenses/LICENSE-2.0
 

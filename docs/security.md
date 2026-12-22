@@ -37,7 +37,7 @@ Before symbol bodies or excerpts are written to `.cognis/uckg.db` or passed to t
 - JSON Web Tokens (JWTs) and PEM private keys
 - High-entropy values paired with `password=`, `secret=`, `token=`, or `api_key=`
 
-Matched values are replaced with deterministic redaction placeholders; raw secrets are never persisted.
+Recognized patterns are redacted; this is not a guarantee that all sensitive text is detected. Protect the index, backups, endpoint files and tool outputs as repository data. A connected agent may forward retrieved excerpts to its model provider.
 
 ## MCP Resource Caps & Concurrency Controls
 
@@ -70,7 +70,7 @@ Every MCP tool invocation appends a JSONL entry to `.cognis/audit.log` containin
 - ISO-8601 timestamp
 - tool name
 - SHA-256 hash of arguments (never raw source code or query text)
-- execution duration and ok/error status
+- `ok` success flag (latency is not part of the audit entry)
 
 ## Reporting Vulnerabilities
 

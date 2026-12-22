@@ -39,6 +39,8 @@ All runtime surfaces are subcommands of the single `cognis` binary (`bins/cognis
 | `cognis mcpd` | Read-only MCP server (`stdio`, thin `proxy`, or loopback `http`) serving the 12 tools and `cognis://live/guardrails` |
 | `cognis owner` | Background repository daemon owner used when thin-proxy deduplication is active |
 
+The owner shares a model slot with its query engine, not across process boundaries. `indexd` can hold a separate ONNX session. Index changes publish atomically; readers pin a committed generation while newer batches build. Concurrent misses share graph construction. Symbol records carry indexed excerpts rather than lossless full source. See [memory budgets and failure behavior](performance.md).
+
 ## End-to-End Data Flow
 
 ```text
@@ -97,5 +99,5 @@ See [csar.md](csar.md) for formal equations, theorems, and proofs.
 | **Retrieval** | `symbol_lookup` | Exact or fuzzy lookup of one symbol by ID or qualified name |
 | **Retrieval** | `symbol_search` | SQLite FTS5 lexical symbol search |
 | **Retrieval** | `semantic_search` | Local ONNX vector KNN search |
-| **Retrieval** | `resolve_symbols` | Batch-hydrate up to 50 symbol IDs into full source records |
+| **Retrieval** | `resolve_symbols` | Batch-hydrate up to 50 symbol IDs into indexed records with line ranges and optional excerpts |
 | **Retrieval** | `dependency_trace` | Caller (`in`), callee (`out`), or bidirectional (`both`) graph traversal |

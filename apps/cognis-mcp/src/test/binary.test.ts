@@ -5,6 +5,7 @@ import "./testHarness";
 import assert from "node:assert/strict";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import { createServer } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -18,6 +19,7 @@ import {
   detectTargetTriple,
   initManagedBinary,
   installManagedBinary,
+  installReleaseAsset,
   installedBinaryVersion,
   isManagedBinaryInstalled,
   managedBinaryPath,
@@ -268,6 +270,73 @@ test("installManagedBinary downloads, verifies the checksum, and stages the bina
   assert.ok(requested.some((u) => u.endsWith(".sha256")));
 
   fs.rmSync(storageDir, { recursive: true, force: true });
+});
+
+test("managed install and uninstall never modify an explicit engine override", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cognis-external-engine-"));
+  const external = path.join(dir, "my-engine");
+  const prior = process.env.COGNIS_BINARY_PATH;
+  t.after(() => {
+    if (prior === undefined) delete process.env.COGNIS_BINARY_PATH;
+    else process.env.COGNIS_BINARY_PATH = prior;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.writeFileSync(external, "owner supplied");
+  process.env.COGNIS_BINARY_PATH = external;
+  initManagedBinary(fakeContext(path.join(dir, "storage"), "9.9.9") as never, "9.9.9");
+  const body = Buffer.from("packaged binary");
+  const outcome = await installManagedBinary(silentProgress() as never, noCancelToken() as never, {
+    download: async url => ({ ok: true, status: 200, body: url.endsWith(".sha256") ? Buffer.from(sha256Hex(body)) : body }),
+  });
+  assert.equal(managedBinaryPath(), external);
+  assert.equal(path.dirname(outcome.path), path.join(dir, "storage", "bin"));
+  assert.deepEqual(fs.readFileSync(outcome.path), body);
+  await uninstallManagedBinary();
+  assert.equal(fs.readFileSync(external, "utf8"), "owner supplied");
+});
+
+test("streamed asset is published only after verification and a cancelled replacement leaves it intact", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cognis-stream-test-"));
+  const dest = path.join(dir, "asset");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const chunks = [Buffer.alloc(65536, 1), Buffer.alloc(65536, 2)];
+  const digest = sha256Hex(Buffer.concat(chunks));
+  let cancelNext = false;
+  let aborted = false;
+  let cancel: (() => void) | undefined;
+  const server = createServer((req, res) => {
+    if (req.url === "/asset.sha256") { res.end(digest); return; }
+    res.write(chunks[0]);
+    if (cancelNext) {
+      aborted = true;
+      cancel?.();
+    } else {
+      setImmediate(() => res.end(chunks[1]));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const install = () => installReleaseAsset({
+    url: `http://127.0.0.1:${address.port}/asset`, dest,
+    token: {
+      get isCancellationRequested() { return aborted; },
+      onCancellationRequested(callback) {
+        cancel = () => callback(undefined);
+        return { dispose: () => { cancel = undefined; } };
+      },
+    },
+    fetchError: status => new Error(`HTTP ${status}`),
+    checksumError: () => new Error("checksum mismatch"),
+    publish: tmp => fs.renameSync(tmp, dest),
+  });
+  assert.equal(await install(), 131072);
+  assert.deepEqual(fs.readFileSync(dest), Buffer.concat(chunks));
+  cancelNext = true;
+  await assert.rejects(install(), /cancel|abort/i);
+  assert.deepEqual(fs.readdirSync(dir), ["asset"]);
+  assert.deepEqual(fs.readFileSync(dest), Buffer.concat(chunks));
 });
 
 test("installManagedBinary refuses to install on a checksum mismatch", async () => {

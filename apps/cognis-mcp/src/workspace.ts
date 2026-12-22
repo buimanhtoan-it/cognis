@@ -753,7 +753,7 @@ export async function enableMcp(options?: { silent?: boolean }): Promise<string>
  * error guidance. The per-host reload guide remains available for connecting a
  * client Cognis did not write to (see {@link renderMcpConnectGuide}).
  */
-export async function connectMcp(): Promise<void> {
+export async function connectMcp(options: { silent?: boolean } = {}): Promise<void> {
   const folder = requireWorkspaceFolder();
   const repoRoot = folder.uri.fsPath;
 
@@ -761,6 +761,8 @@ export async function connectMcp(): Promise<void> {
   const { configPath, serverName } = await enableMcpForWorkspace(repoRoot);
   setMcpEnabled(repoRoot, true);
   trace.info("connectMcp", "Wrote mcp.json", { configPath, serverName });
+
+  if (options.silent) return;
 
   // Reveal the actual file so the change is concrete and inspectable.
   try {
@@ -770,6 +772,12 @@ export async function connectMcp(): Promise<void> {
     // Non-fatal: the file is written regardless of whether the editor can open it.
   }
 
+  if (resolveMcpHost() === "vscode") {
+    const choice = await vscode.window.showInformationMessage(
+      `Connected ${serverName}. Open MCP: List Servers to start it if prompted.`, "List Servers");
+    if (choice === "List Servers") await vscode.commands.executeCommand("workbench.mcp.listServer");
+    return;
+  }
   const choice = await vscode.window.showInformationMessage(
     `Wrote the Cognis MCP server "${serverName}" to ${configPath}. ` +
       "Reload the window so your editor launches it.",
@@ -810,10 +818,8 @@ function hostReloadSteps(host: string, configPath?: string): string {
     case "vscode":
       return [
         `1. Cognis wrote the server entry to ${where}.`,
-        "2. Make sure your MCP-capable extension (e.g. Copilot Chat agent mode) " +
-          "points at this `mcp.json`.",
-        "3. Reload the window (**Ctrl+Shift+P → Developer: Reload Window**) so the " +
-          "tools load.",
+        "2. Run **MCP: List Servers** in the Command Palette and select the Cognis server.",
+        "3. Choose **Start** if needed. Review VS Code’s trust prompt, then use the Cognis tools in agent chat.",
       ].join("\n");
     case "claude":
       return [

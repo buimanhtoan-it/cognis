@@ -472,6 +472,14 @@ test("runStartCognis runs install → setup → live indexing → connect MCP in
   assert.equal(warnings.length, 0);
 });
 
+test("repeated Start clicks share a single install, index and connection", async () => {
+  await resetState();
+  const start = getCommand("cognis.startCognis");
+  await Promise.all([start(), start(), start()]);
+  assert.deepEqual(sequenceCalls(), SEQUENCE);
+  assert.ok(!infos.some((message) => message.includes("Set up this workspace now?")));
+});
+
 test("runStartCognis stops early when the engine install does not complete", async () => {
   await resetState();
   st.installSucceeds = false; // engine never becomes runnable

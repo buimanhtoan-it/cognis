@@ -17,6 +17,50 @@ use crate::pipeline::{
 use crate::resolver::{normalize_ident, resolve_edges, to_edges};
 
 const REFERENCE_CANDIDATE_CAP: usize = 256;
+const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STAGE_BYTES: usize = 64 * 1024 * 1024;
+
+// Admission budget for changed source and old/new extracted symbol payloads. This is
+// not a process RSS cap: tree-sitter scratch space, SQLite and ONNX are separate.
+struct StageBudget(usize);
+impl StageBudget {
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(bytes).ok_or_else(|| CognisError::Store(
+            "index staging budget exceeded (64 MiB); narrow the indexed scope; previous generation unchanged".into()
+        ))?;
+        Ok(())
+    }
+    fn symbols(&mut self, symbols: &[Symbol]) -> Result<()> {
+        for s in symbols {
+            self.reserve(std::mem::size_of::<Symbol>())?;
+            for field in [
+                &s.id,
+                &s.name,
+                &s.qualified_name,
+                &s.language,
+                &s.module,
+                &s.file_path,
+                &s.content_hash,
+            ]
+            .into_iter()
+            .chain(
+                [
+                    &s.signature,
+                    &s.docstring,
+                    &s.body_excerpt,
+                    &s.semantic_summary,
+                ]
+                .into_iter()
+                .flatten(),
+            )
+            .chain(s.untrusted_flags.iter())
+            {
+                self.reserve(field.capacity())?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The source-tree view to compare against the durable file cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +93,14 @@ impl<'a> ChangePlanner<'a> {
 
     /// Plan exactly one atomic publication from the current tree and cache state.
     pub fn plan(&self, request: PlanRequest) -> Result<PublishBatch> {
+        self.plan_with_budget(request, StageBudget(MAX_STAGE_BYTES))
+    }
+
+    fn plan_with_budget(
+        &self,
+        request: PlanRequest,
+        mut budget: StageBudget,
+    ) -> Result<PublishBatch> {
         let root = canonical(self.repo_root);
         let reason = match &request {
             PlanRequest::Touched(_) => PublishReason::Incremental,
@@ -97,6 +149,9 @@ impl<'a> ChangePlanner<'a> {
             let abs = root.join(Path::new(&rel));
             let bytes = match read_exact_bytes(&abs) {
                 Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(store_error(e))
+                }
                 Err(_) => {
                     // The path was admitted moments ago but is now unreadable
                     // (rename source, missed delete, or a race). Drop its cache
@@ -119,10 +174,20 @@ impl<'a> ChangePlanner<'a> {
                         && symbol_state_ok
                 });
             if !unchanged {
-                changed.insert(rel, self.parse_file(&abs, &bytes, hash, old_symbols)?);
+                changed.insert(
+                    rel,
+                    self.parse_file(&abs, &bytes, hash, old_symbols, &mut budget)?,
+                );
             }
         }
 
+        let mut deleted_ids = BTreeSet::new();
+        for path in &deleted {
+            for id in self.db.symbol_ids_in_file(path)? {
+                budget.reserve(std::mem::size_of::<String>() + id.capacity())?;
+                deleted_ids.insert(id);
+            }
+        }
         let trigger_ids = changed
             .values()
             .flat_map(|file| file.old_symbols.iter().map(|symbol| symbol.id.clone()))
@@ -131,19 +196,45 @@ impl<'a> ChangePlanner<'a> {
                     .values()
                     .flat_map(|file| file.symbols.iter().map(|symbol| symbol.id.clone())),
             )
-            .chain(
-                deleted
-                    .iter()
-                    .map(|path| self.db.symbol_ids_in_file(path))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .flatten(),
-            )
+            .chain(deleted_ids.iter().cloned())
             .collect::<BTreeSet<_>>();
 
-        self.add_affected_dependents(&root, &mut changed, &trigger_ids)?;
-        self.add_reference_dependents(&root, &mut changed, &trigger_ids)?;
-        self.build_batch(reason, changed, deleted)
+        // Dependents pulled in by one pass can themselves change symbol ids
+        // (e.g. a reference dependent that was edited on disk since it was last
+        // indexed), which strands the inbound edges of *their* callers. Repeat
+        // until no new file joins the batch so the result does not depend on
+        // which path happened to trigger the re-plan (batch confluence). Later
+        // rounds only follow ids that actually changed, so unchanged dependents
+        // never cascade through the whole call graph.
+        let mut trigger_ids = trigger_ids;
+        loop {
+            let before = changed.keys().cloned().collect::<BTreeSet<_>>();
+            self.add_affected_dependents(&root, &mut changed, &trigger_ids, &mut budget)?;
+            self.add_reference_dependents(&root, &mut changed, &trigger_ids, &mut budget)?;
+            trigger_ids = changed
+                .iter()
+                .filter(|(path, _)| !before.contains(*path))
+                .flat_map(|(_, file)| {
+                    let old = file
+                        .old_symbols
+                        .iter()
+                        .map(|symbol| symbol.id.as_str())
+                        .collect::<BTreeSet<_>>();
+                    let new = file
+                        .symbols
+                        .iter()
+                        .map(|symbol| symbol.id.as_str())
+                        .collect::<BTreeSet<_>>();
+                    old.symmetric_difference(&new)
+                        .map(|id| (*id).to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            if trigger_ids.is_empty() {
+                break;
+            }
+        }
+        self.build_batch(reason, changed, deleted, deleted_ids)
     }
 
     fn read_cached_file(&self, path: &str) -> Result<Option<CachedFile>> {
@@ -186,13 +277,16 @@ impl<'a> ChangePlanner<'a> {
         bytes: &[u8],
         hash: String,
         old_symbols: Vec<Symbol>,
+        budget: &mut StageBudget,
     ) -> Result<PlannedFile> {
+        budget.reserve(bytes.len())?;
+        budget.symbols(&old_symbols)?;
         let rel = relativize(abs, &canonical(self.repo_root)).ok_or_else(|| {
             CognisError::Store(format!("path is outside repository: {}", abs.display()))
         })?;
         let size_bytes = i64::try_from(bytes.len()).map_err(store_error)?;
         let parsed_at = unix_timestamp()?;
-        let Some(source) = std::str::from_utf8(bytes).ok().map(str::to_owned) else {
+        let Some(source) = std::str::from_utf8(bytes).ok() else {
             // Requirement 10.7: invalid UTF-8 records Failed, drops derived
             // rows, and lets the rest of the batch continue.
             return Ok(PlannedFile {
@@ -209,11 +303,11 @@ impl<'a> ChangePlanner<'a> {
             });
         };
         let parsed = if detect_language(abs, self.config).is_some() {
-            parse_source(&rel, &source)
+            parse_source(&rel, source)
         } else if let Some(kind) = detect_artifact(abs, self.config) {
-            extract_artifact(kind, &rel, &source)
+            extract_artifact(kind, &rel, source)
         } else {
-            parse_source(&rel, &source)
+            parse_source(&rel, source)
         };
         let language = parsed
             .language
@@ -230,6 +324,7 @@ impl<'a> ChangePlanner<'a> {
                 .map(|symbol| self.enricher.enrich(symbol).symbol)
                 .collect::<Vec<_>>()
         };
+        budget.symbols(&symbols)?;
         Ok(PlannedFile {
             row: FileCacheRow {
                 path: rel,
@@ -248,6 +343,7 @@ impl<'a> ChangePlanner<'a> {
         root: &Path,
         changed: &mut BTreeMap<String, PlannedFile>,
         trigger_ids: &BTreeSet<String>,
+        budget: &mut StageBudget,
     ) -> Result<()> {
         let ids = trigger_ids.iter().cloned().collect::<Vec<_>>();
         if ids.is_empty() {
@@ -265,10 +361,10 @@ impl<'a> ChangePlanner<'a> {
             if changed.contains_key(&symbol.file_path) || !is_admitted(&abs, root, self.config) {
                 continue;
             }
-            let bytes = read_exact_bytes(&abs)?;
+            let bytes = read_exact_bytes(&abs).map_err(store_error)?;
             let hash = exact_byte_hash(&bytes);
             let old_symbols = self.db.symbols_in_file(&symbol.file_path)?;
-            let file = self.parse_file(&abs, &bytes, hash, old_symbols)?;
+            let file = self.parse_file(&abs, &bytes, hash, old_symbols, budget)?;
             changed.insert(symbol.file_path, file);
         }
         Ok(())
@@ -279,6 +375,7 @@ impl<'a> ChangePlanner<'a> {
         root: &Path,
         changed: &mut BTreeMap<String, PlannedFile>,
         trigger_ids: &BTreeSet<String>,
+        budget: &mut StageBudget,
     ) -> Result<()> {
         let initial_paths = changed.keys().cloned().collect::<BTreeSet<_>>();
         let changed_symbols = changed
@@ -328,10 +425,10 @@ impl<'a> ChangePlanner<'a> {
             {
                 continue;
             }
-            let bytes = read_exact_bytes(&abs)?;
+            let bytes = read_exact_bytes(&abs).map_err(store_error)?;
             let hash = exact_byte_hash(&bytes);
             let old_symbols = self.db.symbols_in_file(&symbol.file_path)?;
-            let file = self.parse_file(&abs, &bytes, hash, old_symbols)?;
+            let file = self.parse_file(&abs, &bytes, hash, old_symbols, budget)?;
             changed.insert(symbol.file_path, file);
         }
         Ok(())
@@ -340,48 +437,34 @@ impl<'a> ChangePlanner<'a> {
     fn build_batch(
         &self,
         reason: PublishReason,
-        changed: BTreeMap<String, PlannedFile>,
+        mut changed: BTreeMap<String, PlannedFile>,
         deleted: BTreeSet<String>,
+        deleted_ids: BTreeSet<String>,
     ) -> Result<PublishBatch> {
         let mut batch = PublishBatch::empty(reason);
         batch.file_deletes.extend(deleted.iter().cloned());
 
-        let deleted_ids = deleted
-            .iter()
-            .map(|path| self.db.symbol_ids_in_file(path))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<BTreeSet<_>>();
-        let old_symbols = changed
-            .values()
-            .flat_map(|file| file.old_symbols.iter().cloned())
-            .chain(
-                deleted
-                    .iter()
-                    .map(|path| self.db.symbols_in_file(path))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .flatten(),
-            )
-            .collect::<Vec<_>>();
+        let old_ids: Vec<_> = changed
+            .values_mut()
+            .flat_map(|file| std::mem::take(&mut file.old_symbols))
+            .map(|symbol| symbol.id)
+            .chain(deleted_ids)
+            .collect();
 
         let new_symbols = changed
-            .values()
-            .flat_map(|file| file.symbols.iter().cloned())
+            .values_mut()
+            .flat_map(|file| std::mem::take(&mut file.symbols))
             .collect::<Vec<_>>();
         let new_ids = new_symbols
             .iter()
             .map(|symbol| symbol.id.as_str())
             .collect::<BTreeSet<_>>();
-        let stale_ids = old_symbols
+        let stale_ids = old_ids
             .iter()
-            .map(|symbol| symbol.id.clone())
-            .chain(deleted_ids)
             .filter(|id| !new_ids.contains(id.as_str()))
+            .cloned()
             .collect::<BTreeSet<_>>();
 
-        batch.symbol_upserts = new_symbols.clone();
         batch.symbol_deletes = stale_ids.iter().cloned().collect();
         batch.vector_deletes = stale_ids.iter().cloned().collect();
         batch.queue_remove = stale_ids.iter().cloned().collect();
@@ -394,10 +477,6 @@ impl<'a> ChangePlanner<'a> {
             })
             .collect();
 
-        let old_ids = old_symbols
-            .iter()
-            .map(|symbol| symbol.id.clone())
-            .collect::<Vec<_>>();
         batch.edge_deletes = self
             .db
             .edges_incident(&old_ids, Direction::Out)?
@@ -430,6 +509,7 @@ impl<'a> ChangePlanner<'a> {
         batch
             .edge_deletes
             .retain(|edge| !replacement_edges.contains(edge));
+        batch.symbol_upserts = new_symbols;
         sort_batch(&mut batch);
         Ok(batch)
     }
@@ -676,9 +756,29 @@ fn admitted_language(abs: &Path, config: &Config) -> String {
     "text".to_string()
 }
 
-fn read_exact_bytes(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path)
-        .map_err(|error| CognisError::Store(format!("read {}: {error}", path.display())))
+fn read_exact_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let too_large = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{} exceeds index file budget (4 MiB); previous generation unchanged",
+                path.display()
+            ),
+        )
+    };
+    if size > MAX_SOURCE_BYTES as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 fn parse_status(value: &str) -> ParseStatus {
@@ -770,6 +870,35 @@ mod tests {
         ));
         std::fs::create_dir_all(path.join("src")).unwrap();
         path
+    }
+
+    #[test]
+    fn staging_budget_refuses_without_publishing_partial_or_deleted_rows() {
+        let root = workspace("budget");
+        let path = root.join("src/a.py");
+        std::fs::write(&path, "def before():\n    return 1\n").unwrap();
+        let db = Database::open(root.join("index.db")).unwrap();
+        let config = Config::default();
+        let planner = ChangePlanner::new(&db, &config, &root);
+        publish(&db, &planner.plan(PlanRequest::Full).unwrap());
+        let previous = db.symbol_ids_in_file("src/a.py").unwrap();
+        assert!(!previous.is_empty());
+        assert!(planner
+            .plan_with_budget(PlanRequest::Full, StageBudget(1))
+            .unwrap_err()
+            .to_string()
+            .contains("staging budget"));
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_SOURCE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(planner
+            .plan(PlanRequest::Touched(vec![path]))
+            .unwrap_err()
+            .to_string()
+            .contains("file budget"));
+        assert_eq!(db.symbol_ids_in_file("src/a.py").unwrap(), previous);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

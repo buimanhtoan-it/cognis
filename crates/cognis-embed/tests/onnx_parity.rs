@@ -69,6 +69,47 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[test]
+fn onnx_large_batch_matches_individual_embeddings() {
+    let cfg = Config::default();
+    let dir = model_dir(&cfg.embedder.model);
+    if !dir.join("model.onnx").exists() || !dir.join("tokenizer.json").exists() {
+        eprintln!("SKIP onnx batch regression: model assets not found in {dir:?}");
+        return;
+    }
+
+    let dim = cfg.embedder.dim as usize;
+    let embedder = OnnxEmbedder::from_model_dir(&dir, dim).expect("load onnx embedder");
+    let samples = [
+        String::new(),
+        String::from("An HTTP client follows redirects and retries failed requests."),
+        "long source code with many tokens ".repeat(100),
+    ];
+    let references: Vec<Vec<f32>> = samples
+        .iter()
+        .map(|text| embedder.embed_text(text).expect("embed individual text"))
+        .collect();
+    assert!(embedder.embed_batch(&[]).expect("empty batch").is_empty());
+
+    // Two full sub-batches and a final partial one, with different text lengths
+    // to exercise padding and truncation as well as output order.
+    let texts: Vec<String> = (0..65)
+        .map(|i| samples[i % samples.len()].clone())
+        .collect();
+    let got = embedder.embed_batch(&texts).expect("embed large batch");
+    assert_eq!(got.len(), texts.len());
+    for (i, vector) in got.iter().enumerate() {
+        assert_eq!(vector.len(), dim);
+        assert!(vector.iter().all(|value| value.is_finite()));
+        let norm: f32 = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "non-unit vector at {i}");
+        assert!(
+            cosine(vector, &references[i % references.len()]) >= COSINE_MIN,
+            "batched embedding differs from individual embedding at {i}"
+        );
+    }
+}
+
+#[test]
 fn onnx_local_matches_sentence_transformers_reference() {
     let cfg = Config::default();
     let model = cfg.embedder.model.clone();

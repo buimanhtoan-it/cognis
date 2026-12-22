@@ -109,7 +109,7 @@ suite("Full-stack: real VS Code host + real Rust engine binary", () => {
     // COGNIS_BINARY_PATH (binary.ts override) so the extension resolves the
     // Rust binary for cli/mcpd/indexd.
     const cfg = vscode.workspace.getConfiguration("cognis");
-    await cfg.update("mcpHost", "cursor", vscode.ConfigurationTarget.Workspace);
+    await cfg.update("mcpHost", "auto", vscode.ConfigurationTarget.Workspace);
     await cfg.update("mcpConfigScope", "workspace", vscode.ConfigurationTarget.Workspace);
 
     const ext = vscode.extensions.getExtension(EXTENSION_ID);
@@ -141,19 +141,22 @@ suite("Full-stack: real VS Code host + real Rust engine binary", () => {
         `--- diagnostics trace ---\n${dumpTrace()}`
     );
 
-    // Observable outcome 2: a real workspace mcp.json was written (cursor host,
-    // workspace scope -> <ws>/.cursor/mcp.json) with a Cognis server entry.
-    const mcpPath = path.join(workspace, ".cursor", "mcp.json");
-    const mcpWritten = await waitFor(() => fs.existsSync(mcpPath), 30_000);
+    // Verify the active editor's format, not the internal CLI payload.
+    const mcpPath = path.join(workspace, ".vscode", "mcp.json");
+    const mcpWritten = await waitFor(() => {
+      if (!fs.existsSync(mcpPath)) return false;
+      const doc = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+      return Object.keys(doc.servers ?? {}).some(n => n.startsWith("cognis-"));
+    }, 30_000);
     assert.ok(
       mcpWritten,
-      `setupWorkspace did not write .cursor/mcp.json\n--- diagnostics trace ---\n${dumpTrace()}`
+      `setupWorkspace did not write .vscode/mcp.json\n--- diagnostics trace ---\n${dumpTrace()}`
     );
     const mcp = JSON.parse(fs.readFileSync(mcpPath, "utf8")) as {
-      mcpServers?: Record<string, unknown>;
+      servers?: Record<string, unknown>;
     };
-    assert.ok(mcp.mcpServers, "mcp.json missing mcpServers");
-    const serverNames = Object.keys(mcp.mcpServers);
+    assert.ok(mcp.servers, "VS Code mcp.json missing servers");
+    const serverNames = Object.keys(mcp.servers);
     assert.ok(
       serverNames.some((n) => n.startsWith("cognis")),
       `mcp.json has no cognis server entry: ${serverNames.join(", ")}`

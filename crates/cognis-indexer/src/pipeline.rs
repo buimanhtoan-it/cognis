@@ -562,19 +562,6 @@ impl IndexerPipeline {
             return Ok(());
         }
 
-        let queued = batch
-            .symbol_upserts
-            .iter()
-            .map(|symbol| QueuedSymbol {
-                symbol_id: symbol.id.clone(),
-                file_path: symbol.file_path.clone(),
-            })
-            .collect::<Vec<_>>();
-        let symbol_ids = queued
-            .iter()
-            .map(|symbol| symbol.symbol_id.clone())
-            .collect::<Vec<_>>();
-
         enum ModelOutcome {
             Vectors {
                 rows: Vec<(String, Vec<f32>)>,
@@ -600,23 +587,15 @@ impl IndexerPipeline {
                 None if !self.allow_demand_load => ModelOutcome::NoSemantic,
                 None => ModelOutcome::NeedPending,
                 Some(borrow) => {
-                    let texts: Vec<String> =
-                        batch.symbol_upserts.iter().map(embedding_text).collect();
-                    match borrow.embedder().embed_batch(&texts) {
-                        Ok(vectors) if vectors.len() == batch.symbol_upserts.len() => {
-                            let dim = vectors
+                    match prepare_embedding_rows(borrow.embedder(), &batch.symbol_upserts) {
+                        Some(rows) => {
+                            let dim = rows
                                 .first()
-                                .map(|vector| vector.len())
+                                .map(|(_, vector)| vector.len())
                                 .unwrap_or_else(|| borrow.embedder().embedding_dim());
-                            let rows = batch
-                                .symbol_upserts
-                                .iter()
-                                .map(|symbol| symbol.id.clone())
-                                .zip(vectors)
-                                .collect();
                             ModelOutcome::Vectors { rows, dim }
                         }
-                        _ => ModelOutcome::NeedPending,
+                        None => ModelOutcome::NeedPending,
                     }
                 }
             }
@@ -625,16 +604,26 @@ impl IndexerPipeline {
         match outcome {
             ModelOutcome::NoSemantic => {
                 batch.queue_enqueue.clear();
-                batch.queue_remove.extend(symbol_ids);
+                batch
+                    .queue_remove
+                    .extend(batch.symbol_upserts.iter().map(|symbol| symbol.id.clone()));
             }
             ModelOutcome::NeedPending => {
                 batch.vector_upserts.clear();
-                batch.queue_enqueue = queued;
+                batch.queue_enqueue.clear();
+                batch
+                    .queue_enqueue
+                    .extend(batch.symbol_upserts.iter().map(|symbol| QueuedSymbol {
+                        symbol_id: symbol.id.clone(),
+                        file_path: symbol.file_path.clone(),
+                    }));
             }
             ModelOutcome::Vectors { rows, dim } => {
                 batch.vector_upserts = rows;
                 batch.queue_enqueue.clear();
-                batch.queue_remove.extend(symbol_ids);
+                batch
+                    .queue_remove
+                    .extend(batch.symbol_upserts.iter().map(|symbol| symbol.id.clone()));
                 batch.fingerprint = Some(self.vector_fingerprint(dim));
             }
         }
@@ -826,6 +815,28 @@ pub(crate) fn canonical(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Bound transient embedding text to one window while retaining ordered vector
+/// rows for a single publish. Any failed or short/long window drops all staged
+/// rows so the caller can queue the entire symbol batch instead.
+fn prepare_embedding_rows(
+    embedder: &dyn Embedder,
+    symbols: &[Symbol],
+) -> Option<Vec<(String, Vec<f32>)>> {
+    const WINDOW_SIZE: usize = 32;
+    let mut rows = Vec::with_capacity(symbols.len());
+    for window in symbols.chunks(WINDOW_SIZE) {
+        let vectors = {
+            let texts: Vec<String> = window.iter().map(embedding_text).collect();
+            embedder.embed_batch(&texts).ok()?
+        };
+        if vectors.len() != window.len() {
+            return None;
+        }
+        rows.extend(window.iter().map(|symbol| symbol.id.clone()).zip(vectors));
+    }
+    Some(rows)
+}
+
 /// The text embedded for a symbol Ã¢â‚¬â€ qualified name + signature + docstring +
 /// body excerpt, joined by newlines (empty parts dropped). Mirrors the fields
 /// the lexical FTS row carries, so a natural-language query lands in the same
@@ -902,10 +913,21 @@ pub(crate) fn relativize(abs: &Path, repo_root: &Path) -> Option<String> {
             return Some(rel);
         }
     }
-    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
-        if let Ok(canon_parent) = parent.canonicalize() {
-            return strip(&canon_parent.join(name), repo_root);
+    // The path (and possibly whole directories above it) no longer exists, e.g.
+    // a delete event for the only file in a removed directory. Canonicalize the
+    // nearest still-present ancestor and re-attach the vanished tail.
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cursor = abs;
+    while let Some(name) = cursor.file_name() {
+        tail.push(name);
+        let Some(parent) = cursor.parent() else { break };
+        if let Ok(mut canon) = parent.canonicalize() {
+            for part in tail.iter().rev() {
+                canon.push(part);
+            }
+            return strip(&canon, repo_root);
         }
+        cursor = parent;
     }
     None
 }
@@ -913,6 +935,20 @@ pub(crate) fn relativize(abs: &Path, repo_root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn relativize_resolves_deleted_file_in_removed_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical(tmp.path());
+        // `src/` never exists, so neither the file nor its parent can be
+        // canonicalized; the nearest existing ancestor must be used instead.
+        let missing = tmp.path().join("src").join("deep").join("a.py");
+        assert_eq!(
+            relativize(&missing, &root).as_deref(),
+            Some("src/deep/a.py")
+        );
+    }
 
     /// A tiny deterministic embedder for the wiring tests: a bag-of-letters
     /// vector (26-d, one bucket per ascii letter, L2-normalised). No model, no
@@ -942,6 +978,169 @@ mod tests {
         }
         fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
             texts.iter().map(|t| self.embed_text(t)).collect()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum BatchFault {
+        Error,
+        Short,
+        Long,
+    }
+
+    struct RecordingBatchEmbedder {
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+        second_window_fault: Option<BatchFault>,
+    }
+
+    impl Embedder for RecordingBatchEmbedder {
+        fn embedding_dim(&self) -> usize {
+            1
+        }
+
+        fn embed_text(&self, _text: &str) -> Result<Vec<f32>> {
+            panic!("semantic preparation must use bounded batches")
+        }
+
+        fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(texts.to_vec());
+            let fault = if calls.len() == 2 {
+                self.second_window_fault
+            } else {
+                None
+            };
+            if matches!(fault, Some(BatchFault::Error)) {
+                return Err(cognis_core::CognisError::Model("injected failure".into()));
+            }
+            let mut vectors: Vec<_> = texts
+                .iter()
+                .map(|text| vec![text.lines().next().unwrap().parse::<f32>().unwrap()])
+                .collect();
+            match fault {
+                Some(BatchFault::Short) => {
+                    vectors.pop();
+                }
+                Some(BatchFault::Long) => vectors.push(vec![0.0]),
+                _ => {}
+            }
+            Ok(vectors)
+        }
+    }
+
+    fn semantic_batch(count: usize) -> PublishBatch {
+        let mut batch = PublishBatch::empty(PublishReason::Incremental);
+        batch.symbol_upserts = (0..count)
+            .map(|index| Symbol {
+                id: format!("symbol-{index}"),
+                kind: cognis_core::SymbolKind::Function,
+                name: format!("symbol_{index}"),
+                qualified_name: index.to_string(),
+                language: "python".into(),
+                module: "m".into(),
+                file_path: "m.py".into(),
+                line_start: 1,
+                line_end: 2,
+                signature: Some(format!("def symbol_{index}():")),
+                docstring: Some("documentation".into()),
+                content_hash: index.to_string(),
+                body_excerpt: Some(format!("return {index}")),
+                semantic_summary: None,
+                risk_score: 0.0,
+                ambiguous: false,
+                untrusted_flags: Vec::new(),
+                updated_at: 0,
+            })
+            .collect();
+        batch
+    }
+
+    #[test]
+    fn semantic_preparation_bounds_text_windows_and_preserves_order() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut pipe = IndexerPipeline::with_embedder(
+            mem_db(),
+            Config::default(),
+            Some(Box::new(RecordingBatchEmbedder {
+                calls: Arc::clone(&calls),
+                second_window_fault: None,
+            })),
+        )
+        .unwrap();
+        let mut batch = semantic_batch(65);
+        batch.queue_enqueue.push(QueuedSymbol {
+            symbol_id: "outdated".into(),
+            file_path: "old.py".into(),
+        });
+        batch.queue_remove = vec!["symbol-0".into(), "stale".into()];
+
+        pipe.prepare_semantic_batch(&mut batch).unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.iter().map(Vec::len).collect::<Vec<_>>(), [32, 32, 1]);
+        assert_eq!(
+            calls.iter().flatten().cloned().collect::<Vec<_>>(),
+            batch
+                .symbol_upserts
+                .iter()
+                .map(embedding_text)
+                .collect::<Vec<_>>()
+        );
+        for (index, (id, vector)) in batch.vector_upserts.iter().enumerate() {
+            assert_eq!(id, &format!("symbol-{index}"));
+            assert_eq!(vector, &vec![index as f32]);
+        }
+        assert_eq!(batch.vector_upserts.len(), 65);
+        assert!(batch.queue_enqueue.is_empty());
+        assert_eq!(batch.queue_remove.len(), 66);
+        assert!(batch.queue_remove.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(batch.fingerprint.as_ref().unwrap().dim, 1);
+        assert_eq!(pipe.database().vec_row_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn semantic_preparation_late_window_fault_queues_entire_batch() {
+        for fault in [BatchFault::Error, BatchFault::Short, BatchFault::Long] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut pipe = IndexerPipeline::with_embedder(
+                mem_db(),
+                Config::default(),
+                Some(Box::new(RecordingBatchEmbedder {
+                    calls: Arc::clone(&calls),
+                    second_window_fault: Some(fault),
+                })),
+            )
+            .unwrap();
+            let mut batch = semantic_batch(65);
+            batch.vector_upserts.push(("old-vector".into(), vec![1.0]));
+            batch.queue_remove.push("stale".into());
+
+            pipe.prepare_semantic_batch(&mut batch).unwrap();
+
+            assert_eq!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(Vec::len)
+                    .collect::<Vec<_>>(),
+                [32, 32]
+            );
+            assert!(batch.vector_upserts.is_empty());
+            assert_eq!(
+                batch.queue_enqueue,
+                batch
+                    .symbol_upserts
+                    .iter()
+                    .map(|symbol| QueuedSymbol {
+                        symbol_id: symbol.id.clone(),
+                        file_path: symbol.file_path.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(batch.queue_remove, ["stale"]);
+            assert!(batch.fingerprint.is_none());
+            assert_eq!(pipe.database().vec_row_count().unwrap(), 0);
         }
     }
 

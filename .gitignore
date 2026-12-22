@@ -13,6 +13,7 @@
 # Generated benchmark / evaluation / diagnostic artifacts
 benchmark-reports/
 .benchmarks/
+/cognis-bench-*.zip
 audit.log
 audit.log.*
 diagnostics/

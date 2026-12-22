@@ -1,46 +1,15 @@
-# Observability & Diagnostics
+# Diagnostics and freshness
 
-This document describes the runtime telemetry, logs, and health checks built into `cognis` and `cognis-mcp`.
+Start with **Cognis: Show Activity Log** for setup, downloads and daemon messages. **Cognis: Show Diagnostics Log** opens the extension's `diagnostics.jsonl` in editor global storage; `cognis.logLevel` controls verbosity. Review paths and messages before sharing a log. Do not post `.cognis/mcpd.endpoint`, which can contain a live route credential.
 
-## Overview of Signals
+## Check each layer
 
-1. **Extension Diagnostics Trace (`diagnostics.jsonl`)** — structured JSONL trace of extension commands, CLI spawns, MCP wiring, and guardrail invocations.
-2. **Startup Capability Handshake (`cognis cli handshake`)** — verifies engine/extension contract lockstep and advertises all 12 MCP tools.
-3. **Workspace Health Report (`cognis health`)** — structured check of `.cognis/config.yaml`, SQLite store, vectors, and index freshness.
-4. **MCP Metrics & Audit Log (`.cognis/audit.log`)** — in-memory tool latency/error counters and append-only SHA-256 hashed-argument audit trail.
+1. **Binary:** `cognis --version` and `cognis cli handshake` identify the engine, advertised tools, contract and build capabilities. If the panel and terminal disagree, check `cognis.binaryPath` and which binary your terminal resolves.
+2. **Index:** run `cognis health --json` from the intended repo. `.cognis/indexd-status.json` describes the incremental indexer; `.cognis/owner-status.json` describes the query owner. A live PID or `watching` status is not proof that the latest file change was published.
+3. **Freshness:** ask `symbol_lookup` for a known changed name and inspect `file_path`, content and `source_generation`. Compare `semantic_generation` and `pending_vector_count` when investigating embeddings. Successful lexical lookup does not imply any semantic result. Try `semantic_search` and check for an actual hit.
+4. **After a rejected plan:** the previous generation is still readable. Look in the activity log for `index file budget` or `index staging budget`; narrow the scope before retrying. See [limits](performance.md).
+5. **Memory:** distinguish the owner, separate indexer and editor. A model-free proxy is not a second model session. For a disposable diagnostic run, set `COGNIS_TRACE_RESOURCES=1` in the backend environment before launch to log ONNX ready/drop and graph build events to stderr. `owner-status.json` describes the owner's model, not all process memory.
 
-## Extension Diagnostics Trace
+## Audit trail
 
-- **Location:** `diagnostics.jsonl` inside the editor's global storage directory (size-rotated at 5 MiB) and mirrored to the **Cognis** Output channel.
-- **Open in Editor:** Run **Cognis: Show Diagnostics Log** from the Command Palette.
-- **Verbosity:** Controlled by `cognis.logLevel` (`debug` | `info` | `warn` | `error`).
-- **Privacy:** Records timestamps, scopes, exit codes, durations (`durationMs`), counts, and extension version — never source code, query text, or secrets.
-
-## Version & Contract Handshake
-
-On activation, `cognis-mcp` runs `cognis cli handshake` and compares the engine's `contract_version` and advertised `mcp_tools` (all 12 tools) against `EXPECTED_CONTRACT_VERSION`. Any version or capability mismatch surfaces an actionable repair prompt in the Cognis panel instead of failing silently during agent sessions.
-
-## In-Process MCP Metrics
-
-`cognis mcpd` tracks lightweight counters and histograms per session:
-
-| Metric | Description |
-| --- | --- |
-| `cognis_tool_calls_total` | Total invocations per MCP tool |
-| `cognis_tool_errors_total` | Calls returning a structured error envelope |
-| `cognis_tool_duration_seconds` | Execution latency per tool |
-| `cognis_cache_hits_total` / `misses_total` | Query & result cache hit rates |
-| `cognis_index_size_rows` | Symbol, edge, and vector row counts in `.cognis/uckg.db` |
-
-## Audit Log (`.cognis/audit.log`)
-
-Every MCP tool call appends a JSON line to `.cognis/audit.log` recording timestamp, tool name, SHA-256 argument digest, duration, and status.
-
-## Debugging Checklist
-
-When diagnosing a workspace issue, inspect in order:
-
-1. `cognis health` in the repository root
-2. **Cognis: Show Diagnostics Log** in VS Code / Cursor
-3. `.cognis/indexd-status.json` (live watcher state)
-4. `.cognis/audit.log` (recent MCP tool calls and error codes)
+The server writes best-effort JSONL tool audit entries (`ts`, `tool`, `args_hash`, `ok`), by default in `.cognis/audit.log`. `COGNIS_AUDIT_LOG` selects a path for the managed server. The entries contain an argument digest, not raw arguments, results or a per-call duration. Use client-side timings or the [benchmark harness](performance.md) for latency.

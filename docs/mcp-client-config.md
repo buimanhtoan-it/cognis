@@ -15,8 +15,8 @@ Before connecting a client, ensure:
 ## Automatic Setup (VS Code & Cursor Extension)
 
 1. Install the `cognis-mcp` extension.
-2. Click **Install engine** in the Cognis sidebar (or set `cognis.binaryPath`).
-3. Open your repository and run **Cognis: Set Up Workspace**.
+2. Open your repository folder and click **Start Cognis**. For an unpublished build set `cognis.binaryPath` to a matching local engine first.
+3. Reload your agent session if necessary and use `tools/list` to inspect the live schemas.
 
 The extension writes a workspace-scoped MCP configuration file with resolved `COGNIS_DB_PATH`, `COGNIS_AUDIT_LOG`, and `COGNIS_REPO_ROOT` paths while preserving all non-Cognis MCP servers in your config file.
 
@@ -95,6 +95,8 @@ cognis cli mcp-config --host cursor --repo-root /path/to/repo
 
 ### VS Code `.vscode/mcp.json` (`servers`)
 
+With the extension, click **Start Cognis**. Use **MCP: List Servers** to inspect/start the server and review any trust prompt. If upgrading from 0.1.0 with auto-management disabled, use **Cognis: Connect MCP** to repair the old entry. The CLI's `mcp-config` JSON envelope uses `config.mcpServers` for contract compatibility: it is not a ready-to-paste VS Code document.
+
 ```json
 {
   "servers": {
@@ -119,16 +121,16 @@ cognis cli mcp-config --host cursor --repo-root /path/to/repo
 | Tool / Resource | Purpose |
 | --- | --- |
 | `analyze_patch_impact(file_path?, new_content?, file_edits?)` | **Flagship Guardrail** — Speculative Shadow AST + CSIA change impact, Big-O deltas, `OPT-001..007` findings, breaking call sites, entrypoints & covering tests |
-| `inspect_symbol_complexity(name_or_id, file_path?)` | Intra- and inter-procedural time/space Big-O, loop depth, fan-in/fan-out, and optimization advisories |
-| `trace_blast_radius(symbol_id, new_complexity?, signature_changed?, alpha?, eps?, max_results?)` | CSIA loop-amplified reverse-push blast radius, callers, entrypoints, and minimal test set |
-| `suggest_optimal_refactor(name_or_id?, file_path?, k?)` | Ranked `OPT-001..007` algorithmic optimizations grounded in existing repo helpers |
-| `diffuse_context(query, k?, alpha?, eps?, kind?, file_path?)` | **Flagship Retrieval** — CSAR forward-push spreading-activation recovering full on-path flow |
-| `retrieve_context_capsule(task, max_tokens?, include_runtime?)` | Token-budgeted Context Capsule (RRF + CSAR + untrusted markers) |
-| `discover_symbols(query, k?, kind?, file_path?)` | Hybrid FTS5 lexical + ONNX semantic symbol discovery (RRF-fused) |
-| `symbol_lookup(name_or_id, kind?)` | Exact or fuzzy lookup of a single symbol |
-| `symbol_search(query, k?, kind?, file_path?)` | Lexical FTS5 search over names, signatures, and docstrings |
-| `semantic_search(query, k?, kind?, file_path?)` | Vector KNN concept search over `bge-small-en-v1.5` embeddings |
-| `resolve_symbols(symbol_ids, include_body?)` | Batch-hydrate up to 50 symbol IDs into full source records |
+| `inspect_symbol_complexity(name_or_id?, symbol_ids?, k?)` | Inspect static complexity estimates and optimization advisories |
+| `trace_blast_radius(symbol_id, new_complexity?, signature_changed?)` | Identify callers, entrypoints and tests potentially affected by a change |
+| `suggest_optimal_refactor(target?, code_snippet?, file_path?)` | Suggest refactors grounded in the code under review |
+| `diffuse_context(query, k?)` | Expand search hits along the indexed graph |
+| `retrieve_context_capsule(task, max_tokens?)` | Assemble a token-budgeted context capsule |
+| `discover_symbols(query, k?)` | Combine lexical and semantic search where available |
+| `symbol_lookup(name_or_id, kind?)` | Look up a symbol by ID or name |
+| `symbol_search(query, k?)` | Search by text using FTS5 |
+| `semantic_search(query, k?)` | Vector similarity search using compatible indexed embeddings |
+| `resolve_symbols(symbol_ids)` | Hydrate up to 50 indexed symbol records; `body_excerpt` is not authoritative full source |
 | `dependency_trace(symbol_id, direction?, depth?)` | Caller (`in`), callee (`out`), or bidirectional (`both`) call-graph walk |
 | `cognis://live/guardrails` *(MCP Resource)* | Latest real-time complexity & blast-radius guardrail snapshot |
 
@@ -142,7 +144,7 @@ cognis cli mcp-config --host cursor --repo-root /path/to/repo
 
 ## Multi-Host Ownership & Troubleshooting
 
-- **Canonical Lease Deduplication:** Multiple editors (e.g. Antigravity + Cursor + VS Code) attached to the same canonical repository share one heavy daemon via `.cognis/mcpd.lease` and `.cognis/indexd.lease` when thin-proxy mode is active.
+- **Canonical Lease Deduplication:** In proxy mode multiple hosts can share a query owner for the same canonical repository. The extension's `indexd` watches and publishes file changes in a separate process and may hold its own ONNX session. Do not count proxy, owner and indexer as one process.
 - **Safe Config Updates:** Cognis never deletes or overwrites non-Cognis entries in `mcp.json` / `mcp_config.json`.
 
 | Symptom | Resolution |

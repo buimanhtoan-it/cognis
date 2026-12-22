@@ -2,7 +2,7 @@
   "name": "cognis-mcp",
   "displayName": "Cognis MCP",
   "description": "Real-time algorithmic complexity (Big-O), optimization advisories, CSIA blast-radius guardrails, and CSAR graph-diffusion context for AI coding agents.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "ToanBui",
   "license": "Apache-2.0",
   "icon": "media/icon.png",
@@ -62,6 +62,11 @@
       ]
     },
     "commands": [
+      {
+        "command": "cognis.showStatus",
+        "title": "Show Workspace Status",
+        "category": "Cognis"
+      },
       {
         "command": "cognis.setupWorkspace",
         "title": "Set Up Workspace",
@@ -491,7 +496,7 @@
         "cognis.guardrails.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable real-time algorithmic complexity (Big-O), optimization advisories (OPT-001..OPT-007), and CSIA blast-radius diagnostics."
+          "description": "Show local complexity and optimization hints without starting the engine. To keep the editor responsive, live guardrails skip files over 5,000 lines or 256 Ki UTF-16 code units."
         },
         "cognis.guardrails.codeLens": {
           "type": "boolean",
@@ -500,15 +505,15 @@
         },
         "cognis.guardrails.analyzeOnSave": {
           "type": "boolean",
-          "default": true,
-          "description": "Automatically run inter-procedural Speculative Shadow AST + CSIA patch-impact analysis via MCP when saving files."
+          "default": false,
+          "description": "Also run patch-impact analysis via MCP on save. Off by default so saving a file does not start a guardrail server. During rapid saves only the latest pending save is retained."
         }
       }
     }
   },
   "scripts": {
     "postinstall": "npm run compile",
-    "vscode:prepublish": "npm run clean && npm run compile",
+    "vscode:prepublish": "npm run clean && npm run compile && node -e \"require('node:fs').copyFileSync('../../LICENSE','out/LICENSE')\"",
     "clean": "node -e \"require('node:fs').rmSync('out',{recursive:true,force:true})\"",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
@@ -520,15 +525,19 @@
     "test:e2e": "npm run sim:build && playwright test",
     "lint": "tsc -p ./ --noEmit"
   },
+  "overrides": {
+    "minimatch": "11.0.21",
+    "glob": "15.0.9"
+  },
   "devDependencies": {
     "@playwright/test": "^1.48.0",
     "@types/mocha": "^10.0.10",
     "@types/node": "^20.17.0",
     "@types/vscode": "^1.85.0",
     "@vscode/test-electron": "^2.4.1",
-    "@vscode/vsce": "^3.9.1",
+    "@vscode/vsce": "^4.1.1",
     "fast-check": "^3.23.2",
-    "mocha": "^10.8.2",
+    "mocha": "^12.0.3",
     "typescript": "^5.7.0"
   }
 }

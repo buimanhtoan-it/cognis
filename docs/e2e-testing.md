@@ -30,14 +30,18 @@ Committed golden skeletons in `tests/e2e/contracts/` pin the exact JSON shapes e
 
 ### 3. Extension Guardrail & Lifecycle Suite (`apps/cognis-mcp`)
 
-460+ Mocha tests verify:
+The extension unit and contract suite (`npm test`, using Node's test runner) covers:
 
 - `GuardrailController` parsing of canonical `GuardrailCapsule` payloads, live Big-O CodeLens rendering, `OPT-001..007` & `CSIA` `vscode.Diagnostic` mapping, and `cognis.guardrails.*` configuration toggles (`guardrails.test.ts`).
 - Fresh workspace setup ordering (`init` -> `index --full .` -> `indexd` -> `mcp.json`), MCP migration/rollback safety, binary checksum verification, and panel state machines.
 
-### 4. Full-Stack VS Code Host E2E
+### 4. Packaged native MCP acceptance
 
-`npm run test:host` (and `npm run test:host:large`) launches a real VS Code instance via `@vscode/test-electron` against the compiled `cognis` binary to validate end-to-end workspace bootstrap and MCP querying without mocks.
+Run `python scripts/native_mcp_acceptance.py <vsix> <release-engine-asset> <model-folder> --code <desktop-executable> --cli <code-cli>` from the root (Python 3.11+). Place the `.sha256` sidecar beside the engine. The script installs the VSIX into a new profile, serves just the staged assets from loopback, then runs Start in a trusted fixture workspace with `mcpHost: auto` and no binary override. VS Code's workbench starts the server; `vscode.lm.invokeTool` must find a known function, return a saved change at a newer generation, and keep serving while indexing is paused. The test reopens the same folder without running Start again. It prints timings and the profile path containing `fresh.json`, `reopen.json` and VS Code's MCP logs. These timings include local transfers, not an internet download or LLM chat round trip. After the GitHub Release is available, add `--public-assets` to install the candidate VSIX but download from the default public URLs. After Marketplace propagation, use `--marketplace` to install by extension ID with no mirror; the test refuses to proceed if the gallery supplied a different version. Delete the printed temporary profile when you no longer need the evidence.
+
+### 5. Full-Stack VS Code Host E2E
+
+`npm run test:host:large` uses a separate real VS Code profile and engine binary. See `apps/cognis-mcp/src/test-host-large/runLargeHostTests.ts` for prerequisites. `npm run test:host` uses the same isolated launcher with a small fixture to test commands, setup and watcher cleanup. Neither development-host suite substitutes for the packaged native acceptance above. The [branch/typing benchmark](performance.md) exercises a real editor but does not certify first-install behavior.
 
 ## Running the Test Suites
 
@@ -54,7 +58,7 @@ npm test
 
 # Optional: Playwright webview UI e2e & real VS Code Electron host e2e
 npm run test:e2e
-npm run test:host
+npm run test:host:large
 ```
 
 ## Updating Cross-App Contracts

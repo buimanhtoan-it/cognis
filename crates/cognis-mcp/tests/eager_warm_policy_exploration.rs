@@ -29,11 +29,8 @@
 //! the env var; the fixed `open` must consult the policy and skip construction
 //! when the policy is Lazy.
 //!
-//! We assert on `semantic_available()` as the public, side-effect-free proxy
-//! for "a model/embedder was constructed and wired at open". With a populated
-//! `symbol_vec` and a stub embedder, an eager `open` reports semantic available
-//! immediately (no tool call has happened); a lazy `open` must report it
-//! unavailable until first demand.
+//! A compatible cold slot is eligible for demand-loading without being resident.
+//! Check actual residency before and after a real semantic request.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -153,21 +150,29 @@ fn warm_policy_zero_defers_model_load_until_demand() {
 
     let engine = StoreEngine::open(db_path.to_str().unwrap()).expect("open engine");
 
-    // EXPECTED (fixed): lazy policy ⇒ no embedder wired at open ⇒ semantic not
-    // yet available before any tool call. On unfixed code the embedder is built
-    // eagerly in `open`, so with a populated symbol_vec this is `true`.
-    let available_at_open = semantic_available_at_open(&engine);
-
     std::env::remove_var("COGNIS_MCP_WARM_SEMANTIC_ON_STARTUP");
-    std::fs::remove_dir_all(&repo).ok();
-
     assert!(
-        !available_at_open,
-        "with COGNIS_MCP_WARM_SEMANTIC_ON_STARTUP=0 the engine must defer model \
-         construction until first demand (zero ONNX/embedder session resident at \
-         open); unfixed code builds the embedder eagerly in StoreEngine::open and \
-         ignores the warm policy"
+        semantic_available_at_open(&engine),
+        "cold model must be discoverable"
     );
+    assert!(
+        !engine.model_resident(),
+        "availability check must not load a lazy model"
+    );
+    let caps = Caps::default();
+    let ctx = ToolCtx::new(
+        engine.open_snapshot().unwrap(),
+        Deadline::start(&caps),
+        &caps,
+    );
+    engine.semantic_search(&ctx, "authenticate", 1).unwrap();
+    assert!(
+        engine.model_resident(),
+        "first semantic request must load the slot"
+    );
+    drop(ctx);
+    drop(engine);
+    std::fs::remove_dir_all(&repo).ok();
 }
 
 /// Facet #4 / documented policy — absent env keeps legacy Eager.
@@ -197,9 +202,8 @@ fn open_maps_model_when_warm_policy_env_is_absent() {
 
     let engine = StoreEngine::open(db_path.to_str().unwrap()).expect("open engine");
 
-    // Proxy for "a model/embedder session is resident with zero tool calls".
-    let mapped_at_open = semantic_available_at_open(&engine);
-
+    let mapped_at_open = engine.model_resident();
+    drop(engine);
     std::fs::remove_dir_all(&repo).ok();
 
     assert!(

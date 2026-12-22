@@ -32,6 +32,7 @@ import {
 import { isManagedBinaryActive, managedBinaryPath } from "./binary";
 import { ALL_MCP_TOOLS } from "./contract";
 import { modelEnv } from "./model";
+import { belongsToRepo, hostBlock, removeLegacyVSCodeEntries, serverKey, serverMap } from "./mcpHostDocument";
 import type { McpConfigPayload, McpServerBlock } from "./types";
 
 export type { McpConfigScope } from "./mcpConfigPaths";
@@ -446,14 +447,14 @@ function listMcpConfigCandidates(repoRoot: string, host: string): string[] {
 
 function listCognisServerEntries(
   configPath: string,
+  host: string,
   workspaceKey?: string
 ): Array<{ serverName: string; block: McpServerBlock }> {
   if (!fs.existsSync(configPath)) {
     return [];
   }
   const existing = readJsonFile(configPath);
-  const servers =
-    (existing.mcpServers as Record<string, McpServerBlock> | undefined) ?? {};
+  const servers = serverMap(existing, serverKey(host));
   return Object.entries(servers)
     .filter(([name, block]) => {
       if (workspaceKey && isManagedForWorkspace(block, workspaceKey)) {
@@ -475,6 +476,7 @@ function findConfiguredServerBlockForRepo(
   for (const configPath of listMcpConfigCandidates(repoRoot, host)) {
     for (const { serverName, block } of listCognisServerEntries(
       configPath,
+      host,
       workspaceKey
     )) {
       if (
@@ -619,19 +621,41 @@ export async function isMcpConfigured(repoRoot: string): Promise<boolean> {
   return hasExpectedMcpConfigForRepo(repoRoot);
 }
 
+function prepareServerWrite(doc: Record<string, unknown>, host: string, root: string, name: string): Record<string, unknown> {
+  const key = serverKey(host);
+  const servers = serverMap(doc, key);
+  const workspaceKey = managedWorkspaceKey(root);
+  if (Object.hasOwn(servers, name) && !belongsToRepo(name, servers[name], root, workspaceKey)) {
+    throw new Error(`MCP server name ${name} is already in use. No changes written.`);
+  }
+  removeLegacyVSCodeEntries(doc, host, root, workspaceKey);
+  removeStaleCognisEntriesForRepo(servers, root, name);
+  doc[key] = servers;
+  return servers;
+}
+
+/** An entry in 0.1.0's wrong section grants repair consent, not a working connection. */
+export function hasLegacyVSCodeEntry(repoRoot: string): boolean {
+  if (resolveMcpHost() !== "vscode") return false;
+  const doc = readJsonFile(getMcpConfigPath("vscode", repoRoot));
+  const workspaceKey = managedWorkspaceKey(repoRoot);
+  return Object.entries(serverMap(doc, "mcpServers")).some(([name, block]) =>
+    belongsToRepo(name, block, repoRoot, workspaceKey));
+}
+
 export async function enableMcpForWorkspace(
   repoRoot: string
 ): Promise<{ configPath: string; payload: McpConfigPayload; serverName: string }> {
   const payload = await fetchMcpConfig(repoRoot);
   const serverName = payload.server_name;
-  const configPath = getMcpConfigPath(payload.host, repoRoot);
+  const host = payload.host;
+  const configPath = getMcpConfigPath(host, repoRoot);
   const existing = readJsonFile(configPath);
-  const servers =
-    (existing.mcpServers as Record<string, unknown> | undefined) ?? {};
-  removeStaleCognisEntriesForRepo(servers, repoRoot, serverName);
-  servers[serverName] = payload.config.mcpServers[serverName];
-  existing.mcpServers = servers;
-  writeJsonFile(configPath, existing);
+  const before = JSON.stringify(existing);
+  const servers = prepareServerWrite(existing, host, repoRoot, serverName);
+  servers[serverName] = hostBlock(host, payload.config.mcpServers[serverName]);
+  // A redundant save can restart a connected server in the host.
+  if (before !== JSON.stringify(existing)) writeJsonFile(configPath, existing);
   return { configPath, payload, serverName };
 }
 
@@ -670,9 +694,7 @@ export function writeHttpMcpConfig(
     return { configPath, serverName, written: false, gate };
   }
   const existing = readJsonFile(configPath);
-  const servers =
-    (existing.mcpServers as Record<string, unknown> | undefined) ?? {};
-  removeStaleCognisEntriesForRepo(servers, repoRoot, serverName);
+  const servers = prepareServerWrite(existing, host, repoRoot, serverName);
   const httpBlock = stampManagedMcpEntry(
     {
       ...buildHttpMcpServerBlock(url),
@@ -684,7 +706,6 @@ export function writeHttpMcpConfig(
     host === "kiro"
       ? { ...httpBlock, autoApprove: [...ALL_MCP_TOOLS] }
       : httpBlock;
-  existing.mcpServers = servers;
   writeJsonFile(configPath, existing);
   return { configPath, serverName, written: true, gate };
 }
@@ -696,6 +717,21 @@ export function writeHttpMcpConfig(
  */
 export function canWriteSharedHttpConfig(repoRoot?: string): boolean {
   return isLiveSharedHttpAllowed(repoRoot);
+}
+
+function removeDiskEntries(doc: Record<string, unknown>, host: string, root?: string, workspaceKey?: string): string[] {
+  if (host !== "vscode") return filterOutManagedMcpEntries(serverMap(doc, serverKey(host)), workspaceKey);
+  const removed = new Set<string>();
+  for (const key of ["servers", "mcpServers"]) {
+    const map = serverMap(doc, key);
+    for (const [name, block] of Object.entries(map)) {
+      const ours = root && workspaceKey ? belongsToRepo(name, block, root, workspaceKey) :
+        isCognisOwnedMarker(block) || (isCognisMcpServerName(name) && typeof block?.env?.COGNIS_DB_PATH === "string");
+      if (ours) { delete map[name]; removed.add(name); }
+    }
+    if (key === "mcpServers" && !Object.keys(map).length) delete doc[key];
+  }
+  return [...removed];
 }
 
 export async function disableMcpForWorkspace(
@@ -712,13 +748,10 @@ export async function disableMcpForWorkspace(
       continue;
     }
     const existing = readJsonFile(configPath);
-    const servers =
-      (existing.mcpServers as Record<string, unknown> | undefined) ?? {};
-    const removed = filterOutManagedMcpEntries(servers, workspaceKey);
+    const removed = removeDiskEntries(existing, host, repoRoot, workspaceKey);
     if (removed.length === 0) {
       continue;
     }
-    existing.mcpServers = servers;
     writeJsonFile(configPath, existing);
     removedAny = true;
     lastPath = configPath;
@@ -772,13 +805,10 @@ export async function removeAllCognisMcpEntries(
       continue;
     }
     const existing = readJsonFile(configPath);
-    const servers =
-      (existing.mcpServers as Record<string, unknown> | undefined) ?? {};
-    const removed = filterOutCognisServers(servers);
+    const removed = removeDiskEntries(existing, host);
     if (removed.length === 0) {
       continue;
     }
-    existing.mcpServers = servers;
     writeJsonFile(configPath, existing);
     touched.push({ configPath, serverNames: removed });
   }
@@ -788,7 +818,9 @@ export async function removeAllCognisMcpEntries(
 export async function showMcpConfigPreview(repoRoot: string): Promise<void> {
   const payload = await fetchMcpConfig(repoRoot);
   const doc = await vscode.workspace.openTextDocument({
-    content: JSON.stringify(payload.config, null, 2),
+    content: JSON.stringify({ [serverKey(payload.host)]: {
+      [payload.server_name]: hostBlock(payload.host, payload.config.mcpServers[payload.server_name]),
+    } }, null, 2),
     language: "json",
   });
   await vscode.window.showTextDocument(doc, { preview: true });

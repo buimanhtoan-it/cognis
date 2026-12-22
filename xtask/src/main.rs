@@ -147,7 +147,15 @@ fn build_release_binary(target: &str, args: &DistArgs) -> Result<()> {
     // come from the same crates and are not needed for the shipped artifact.
     let tool = if args.use_cross { "cross" } else { "cargo" };
     let mut cmd = Command::new(tool);
-    cmd.args(["build", "--release", "-p", "cognis", "--bin", "cognis"]);
+    cmd.args([
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "cognis",
+        "--bin",
+        "cognis",
+    ]);
     cmd.args(["--target", target]);
     if let Some(features) = &args.features {
         cmd.args(["--features", features]);
@@ -244,6 +252,13 @@ fn parse_sha256_sidecar(text: &str) -> Result<(String, String)> {
 fn verify_release_binary_reports_truthful_capabilities(binary: &Path) -> Result<()> {
     std::env::remove_var("COGNIS_SQLITE_VEC_PATH");
     let handshake = run_json_command(binary, &["cli", "handshake"], false)?;
+    let version = handshake.get("engine_version").and_then(Value::as_str);
+    if version != Some(env!("CARGO_PKG_VERSION")) {
+        bail!(
+            "engine version {version:?} does not match release {}",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
     let handshake_caps = verify_handshake_payload(&handshake)?;
 
     let repo = fresh_temp_repo()?;

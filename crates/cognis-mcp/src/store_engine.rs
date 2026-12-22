@@ -9,7 +9,7 @@
 //! `resolve_symbol`, `edges_incident`). A database missing any required index
 //! is refused rather than scanned (Requirement 9.7).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -52,10 +52,55 @@ pub fn guard(persisted: Option<&VectorSpaceFingerprint>, query: &ModelFingerprin
     }
 }
 
+/// Keep only the newest generation resident. Older graphs can be reused while a
+/// pinned caller owns one, but late requests must never displace the newest graph.
+#[derive(Default)]
+struct GraphCache {
+    latest: Option<(i64, Arc<CodeGraph>)>,
+    older: HashMap<i64, std::sync::Weak<CodeGraph>>,
+}
+
+impl GraphCache {
+    fn lookup(&self, generation: i64) -> Option<Arc<CodeGraph>> {
+        match &self.latest {
+            Some((g, graph)) if *g == generation => Some(Arc::clone(graph)),
+            _ => self.older.get(&generation)?.upgrade(),
+        }
+    }
+
+    fn get_or_build(
+        cache: &RwLock<Self>,
+        generation: i64,
+        build: impl FnOnce() -> Result<CodeGraph>,
+    ) -> Result<Arc<CodeGraph>> {
+        if let Some(graph) = cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(generation)
+        {
+            return Ok(graph);
+        }
+        // Serialize misses across generations too: overlapping full SQLite/CSR
+        // materializations are precisely the temporary allocation we want to avoid.
+        let mut state = cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(graph) = state.lookup(generation) {
+            return Ok(graph);
+        }
+        let graph = Arc::new(build()?);
+        state.older.retain(|_, weak| weak.strong_count() != 0);
+        if state.latest.as_ref().is_some_and(|(g, _)| *g > generation) {
+            state.older.insert(generation, Arc::downgrade(&graph));
+        } else if let Some((g, old)) = state.latest.replace((generation, Arc::clone(&graph))) {
+            state.older.insert(g, Arc::downgrade(&old));
+        }
+        Ok(graph)
+    }
+}
+
 /// A [`RetrievalEngine`] backed by a `cognis-store` UCKG database.
 pub struct StoreEngine {
     db: Database,
-    model: ModelSlot,
+    model: Arc<ModelSlot>,
     embedder_config: Config,
     query_fingerprint: ModelFingerprint,
     failure_cooldown: Duration,
@@ -66,7 +111,7 @@ pub struct StoreEngine {
     similarity_computations: AtomicU64,
     /// Generation-keyed resident CSR graph cache (`(source_generation, Arc<CodeGraph>)`).
     /// Eliminates per-call SQLite graph rebuilds while the generation is unchanged.
-    resident_graph: RwLock<Option<(i64, Arc<CodeGraph>)>>,
+    resident_graph: RwLock<GraphCache>,
 }
 
 impl StoreEngine {
@@ -75,14 +120,14 @@ impl StoreEngine {
         let query_fingerprint = ModelFingerprint::from_env_or_derive(&embedder_config);
         StoreEngine {
             db,
-            model: ModelSlot::empty(),
+            model: Arc::new(ModelSlot::empty()),
             embedder_config,
             query_fingerprint,
             failure_cooldown: DEFAULT_FAILURE_COOLDOWN,
             allow_demand_load: false,
             integration_edge_context: false,
             similarity_computations: AtomicU64::new(0),
-            resident_graph: RwLock::new(None),
+            resident_graph: RwLock::default(),
         }
     }
 
@@ -91,14 +136,14 @@ impl StoreEngine {
         let query_fingerprint = ModelFingerprint::from_env_or_derive(&embedder_config);
         StoreEngine {
             db,
-            model: ModelSlot::from_optional(embedder),
+            model: Arc::new(ModelSlot::from_optional(embedder)),
             embedder_config,
             query_fingerprint,
             failure_cooldown: DEFAULT_FAILURE_COOLDOWN,
             allow_demand_load: false,
             integration_edge_context: false,
             similarity_computations: AtomicU64::new(0),
-            resident_graph: RwLock::new(None),
+            resident_graph: RwLock::default(),
         }
     }
 
@@ -106,6 +151,11 @@ impl StoreEngine {
     pub fn with_query_fingerprint(mut self, fingerprint: ModelFingerprint) -> Self {
         self.query_fingerprint = fingerprint;
         self
+    }
+
+    /// Snapshot of model residency; unlike semantic availability, this excludes a cold slot.
+    pub fn model_resident(&self) -> bool {
+        self.model.is_loaded()
     }
 
     /// How many persisted-vector similarity comparisons this engine has run.
@@ -118,48 +168,27 @@ impl StoreEngine {
     }
 
     pub fn open_with_policy(path: &str, policy: SemanticWarmPolicy) -> Result<Self> {
-        let db = Database::open(path)?;
-        let config = config_for_db(path);
-        let integration_edge_context = config.artifact.integration_edge_context;
-        let failure_cooldown = failure_cooldown_from_env();
-
-        let model = if policy.is_eager() {
-            let embedder = cognis_embed::build_embedder(&config).ok();
-            ModelSlot::from_optional(embedder)
-        } else {
-            ModelSlot::empty()
-        };
-        let query_fingerprint = ModelFingerprint::from_env_or_derive(&config);
-
-        Ok(StoreEngine {
-            db,
-            model,
-            embedder_config: config,
-            query_fingerprint,
-            failure_cooldown,
-            allow_demand_load: true,
-            integration_edge_context,
-            similarity_computations: AtomicU64::new(0),
-            resident_graph: RwLock::new(None),
-        })
+        Self::from_open_database(Database::open(path)?, policy)
     }
 
     /// Wrap an already-open workspace database (the `Workspace_Owner` path).
     pub fn from_open_database(db: Database, policy: SemanticWarmPolicy) -> Result<Self> {
-        let path = db.path().to_string();
-        let config = config_for_db(&path);
+        let config = config_for_db(db.path());
+        let model = Arc::new(ModelSlot::empty());
+        if policy.is_eager() {
+            let _ = model.warm_with(failure_cooldown_from_env(), || {
+                cognis_embed::build_embedder(&config)
+            });
+        }
+        Ok(Self::with_workspace_model(db, config, model))
+    }
+
+    pub fn with_workspace_model(db: Database, config: Config, model: Arc<ModelSlot>) -> Self {
         let integration_edge_context = config.artifact.integration_edge_context;
         let failure_cooldown = failure_cooldown_from_env();
-
-        let model = if policy.is_eager() {
-            let embedder = cognis_embed::build_embedder(&config).ok();
-            ModelSlot::from_optional(embedder)
-        } else {
-            ModelSlot::empty()
-        };
         let query_fingerprint = ModelFingerprint::from_env_or_derive(&config);
 
-        Ok(StoreEngine {
+        StoreEngine {
             db,
             model,
             embedder_config: config,
@@ -168,8 +197,8 @@ impl StoreEngine {
             allow_demand_load: true,
             integration_edge_context,
             similarity_computations: AtomicU64::new(0),
-            resident_graph: RwLock::new(None),
-        })
+            resident_graph: RwLock::default(),
+        }
     }
 
     pub fn in_memory_fixture() -> Result<Self> {
@@ -241,19 +270,13 @@ impl RetrievalEngine for StoreEngine {
     }
 
     fn resident_code_graph(&self, ctx: &ToolCtx<'_>) -> Result<Arc<CodeGraph>> {
-        let pinned = ctx.pinned;
-        if let Ok(guard) = self.resident_graph.read() {
-            if let Some((gen, ref graph)) = *guard {
-                if gen == pinned && !graph.is_empty() {
-                    return Ok(Arc::clone(graph));
-                }
+        GraphCache::get_or_build(&self.resident_graph, ctx.pinned, || {
+            let graph = ctx.snapshot.build_code_graph(None)?;
+            if std::env::var_os("COGNIS_TRACE_RESOURCES").is_some() {
+                eprintln!("cognis-resource: graph built {}", ctx.pinned);
             }
-        }
-        let built = Arc::new(ctx.snapshot.build_code_graph(None)?);
-        if let Ok(mut guard) = self.resident_graph.write() {
-            *guard = Some((pinned, Arc::clone(&built)));
-        }
-        Ok(built)
+            Ok(graph)
+        })
     }
 
     fn diffuse(
@@ -347,7 +370,7 @@ impl RetrievalEngine for StoreEngine {
     }
 
     fn semantic_available(&self, ctx: &ToolCtx<'_>) -> bool {
-        self.model.is_loaded()
+        (self.model.is_loaded() || self.allow_demand_load)
             && ctx.snapshot.vec_row_count().map(|n| n > 0).unwrap_or(false)
             && self.vector_space_allows(ctx)
     }
@@ -465,6 +488,46 @@ fn build_fixture_db() -> Result<Database> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn graph_cache_four_simultaneous_misses_build_once_even_if_empty() {
+        let cache = RwLock::default();
+        let gate = std::sync::Barrier::new(4);
+        let builds = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        GraphCache::get_or_build(&cache, 1, || {
+                            builds.fetch_add(1, Ordering::Relaxed);
+                            Ok(CodeGraph::from_weighted_triples(vec![], &[], false))
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            let graphs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(builds.load(Ordering::Relaxed), 1);
+            assert!(graphs.iter().all(|g| Arc::ptr_eq(g, &graphs[0])));
+            let latest = GraphCache::get_or_build(&cache, 2, || {
+                Ok(CodeGraph::from_weighted_triples(
+                    vec!["new".into()],
+                    &[],
+                    false,
+                ))
+            })
+            .unwrap();
+            let old =
+                GraphCache::get_or_build(&cache, 1, || panic!("pinned graph rebuilt")).unwrap();
+            assert!(Arc::ptr_eq(&old, &graphs[0]));
+            assert!(Arc::ptr_eq(
+                &latest,
+                &GraphCache::get_or_build(&cache, 2, || panic!("late reader displaced latest"))
+                    .unwrap()
+            ));
+        });
+    }
 
     pub fn fixture_engine() -> StoreEngine {
         StoreEngine::in_memory_fixture().expect("fixture db")

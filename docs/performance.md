@@ -1,58 +1,41 @@
-# Performance & Latency Guide
+# Performance and memory
 
-This document summarizes Cognis latency targets, benchmark suites, caching layers, and agent workflow recommendations.
+## What was measured
 
-## Latency Envelope
+On 21 December 2026 the release candidate code was built with `release-full` for `x86_64-pc-windows-msvc` and the real `bge-small-en-v1.5` model. These measurements predate the 0.1.1 version bump and are not measurements of the final packaged executable. The host ran Windows 11 (build 26100), with 15.9 GiB installed RAM and eight logical CPUs. Four concurrent **MCP protocol clients**, not four local LLMs, requested `retrieve_context_capsule` while a disposable Git repository switched branches three times and a file was edited. Each synthetic Python file had two functions. The harness polled `symbol_lookup`: freshness required new content in a newer committed generation, not simply an empty watcher queue.
 
-| Subsystem | Target (Warm) | Notes |
-| --- | --- | --- |
-| **Speculative Shadow AST + Complexity + `OPT-001..007`** | **under 10 ms** | Pure in-memory tree-sitter parse + AST diff + semiring lattice; zero SQLite writes |
-| **CSIA Reverse-Push Blast Radius (`trace_blast_radius`)** | **under 25 ms** | Loop-amplified reverse PPR over the UCKG call graph |
-| **Full `analyze_patch_impact` (Shadow AST + CSIA)** | **under 40 ms** | Combined complexity delta, optimization scan, breaking call sites, entrypoints & tests |
-| **Lexical retrieval (`symbol_search` / FTS5)** | **under 50 ms** | SQLite FTS5 BM25 |
-| **CSAR `diffuse_context` (forward-push)** | **under 90 ms** | Work bounded by $O(1/(\alpha\varepsilon))$, independent of repository size |
-| **Semantic retrieval (`semantic_search` warm)** | **under 100 ms** | Local `bge-small-en-v1.5` ONNX + vector KNN |
-| **End-to-end `retrieve_context_capsule`** | **under 400 ms** | Planner + RRF hybrid + CSAR on-path context + token budgeting |
-| **Incremental re-index on save (`indexd`)** | **under 2 s** | Content-hash diff + dependent caller re-resolution |
+| Metric | 48 files, 12 changed; VS Code 1.144.0 open | 256 files, 64 changed; no test IDE |
+| --- | ---: | ---: |
+| Owner + indexd peak sampled private bytes | 450.1 MiB | 451.2 MiB |
+| Owner + indexd private bytes after idle | 51.1 MiB | 49.9 MiB |
+| Owner + indexd summed working set, peak / idle | 484.3 / 82.9 MiB | 484.5 / 84.0 MiB |
+| Isolated editor process tree + backend private bytes, peak / idle | 1,720.6 / 1,025.7 MiB | Not applicable |
+| Successful capsule calls / errors | 130 / 0 | 276 / 0 |
+| Capsule latency, p50 / p95 | 342.7 / 636.2 ms | 235.0 / 299.3 ms |
+| Git exit to fresh markers, three switches | 4.917 / 3.099 / 3.171 s | 7.519 / 6.004 / 6.079 s |
+| Single file write to fresh marker | 1.701 s | 1.359 s |
 
-## Running Benchmarks
+The isolated editor kept Cognis activated while the harness managed the daemons. Typing `x` into a small Python document during load took **5.8 ms p95** from the editor command to its document-change event (241 samples). Before load it was 19.9 ms p95 (25 samples); those short, differently warmed samples do not show that loading makes typing faster. Neither number measures physical key-to-pixel latency.
 
-Run the Criterion benchmark suite from the repository root:
+Private bytes are committed process-private memory, not physical RAM. Summed working sets can double-count shared pages. The peaks are sampled; the largest sampling gap during the 48-file load was 373 ms. Idle is the median over the last second of an 11-second quiet period, with **both eviction intervals shortened to 6 seconds**. One run per configuration, no default-TTL overnight soak, no 8 GiB machine/VM measurement and no monorepo memory guarantee. Do not interpret the editor total as the extension's standalone cost.
 
-```bash
-cargo bench
-```
+## Limits and operator controls
 
-Targeted benchmark suites:
+- **Index planning:** up to 4 MiB of source per admitted file and 64 MiB of accounted staging per plan (changed input, extracted symbol payloads, and deleted IDs). This is not a bound on parser scratch space, SQLite, ONNX, or total process memory. An over-budget plan fails before publication: readers retain the previous committed generation, not a partial new index. Add large generated/vendor directory names to `repo.ignore` in `.cognis/config.yaml` **without dropping the existing exclusions**, or use a narrower workspace; rerun indexing and check a known changed symbol. Rebuilding the same oversized scope is not a fix.
+- **Graph:** concurrent cache misses serialize graph construction; an in-flight reader can still retain an older pinned graph. The measured owner built one graph for each of generations 1–5.
+- **Model:** MCP queries and the owner use the same model slot; the live `indexd` is a separate process and can load another session. Both dropped their ONNX sessions during the test and a subsequent semantic query returned results. Owner idle default: `owner.idle_evict_after_s: 900`; standalone indexer default: 300 seconds (`COGNIS_MODEL_IDLE_EVICT_S`). Pending embeddings can delay release. A shorter interval trades idle memory for cold-start latency. `COGNIS_TRACE_RESOURCES=1` emits session-ready/drop and graph-built events to stderr; leave it unset for normal use.
+- **Editor:** local guardrails skip documents over 5,000 lines or 262,144 UTF-16 code units. Deep MCP patch analysis on save is opt-in. These bounds are separate from index admission.
 
-```bash
-cargo bench -p cognis-embed --bench embed_latency
-cargo bench -p cognis-eval --bench diffuse_latency
-```
+## Reproduce on Windows
 
-To benchmark `diffuse_context` against a real indexed workspace:
+Requirements: Git, Python 3.11+ with `psutil`, a Windows `release-full` executable and [real model assets](../assets/models/README.md). For typing measurements also compile the extension (`npm ci` from `apps/cognis-mcp`) and supply `Code.exe`. From the repo root, replace the model path:
 
 ```powershell
-$env:COGNIS_DIFFUSE_DB = ".cognis\uckg.db"
-cargo bench -p cognis-eval --bench diffuse_latency
+$bin = 'target/x86_64-pc-windows-msvc/release/cognis.exe';
+$model = 'D:/models/bge-small-en-v1.5';
+$code = "$env:LOCALAPPDATA/Programs/Microsoft VS Code/Code.exe";
+python scripts/bench_branch_load.py --binary $bin --model $model --code $code --files 48 --changed 12 --ttl 6 --out "$env:TEMP/cognis-editor-48.json";
+python scripts/bench_branch_load.py --binary $bin --model $model --files 256 --changed 64 --ttl 6 --out "$env:TEMP/cognis-backend-256.json";
 ```
 
-Criterion HTML and JSON reports are written under `target/criterion/`.
-
-## Caching & Memory Hygiene
-
-1. **In-Memory Shadow AST:** `analyze_patch_impact` parses only the edited buffer(s) in memory and reads pre-computed caller complexity/edges from SQLite WAL, avoiding re-indexing on every agent iteration.
-2. **Semantic Query LRU (`SemanticLayer`):** Caches up to 1,000 query vectors in memory so repeated agent queries bypass ONNX tokenization and inference.
-3. **MCP Tool Result Cache:** Short-lived TTL cache (`COGNIS_MCP_CACHE_TTL_S`, default `60` seconds) for identical read-only search calls.
-4. **Lazy vs Eager ONNX Warm Policy (`COGNIS_MCP_WARM_SEMANTIC_ON_STARTUP`):**
-   - `0` (default in extension-generated configs): zero ONNX memory footprint at idle until the first semantic tool call; guardrail, AST complexity, lexical, and structural tools respond immediately without loading ONNX.
-   - `1`: pre-loads the ONNX session at `mcpd` startup for zero cold-hit latency on the first semantic query.
-5. **Thin-Proxy Topology (`cognis.mcpStdioMode = "proxy"`):** Deduplicates heavy repository daemons across multiple editor windows/hosts attached to the same canonical repository.
-
-## Profiling
-
-Profile hot paths on release builds using [`samply`](https://github.com/mstange/samply) or [`cargo-flamegraph`](https://github.com/flamegraph-rs/flamegraph):
-
-```bash
-cargo flamegraph -p cognis --bin cognis -- index --full .
-```
+The harness creates and removes its own repo and editor profile. Output includes per-client counts, latency summaries, memory, the binary digest, and lifecycle events. Repeat on a real 8 GiB machine or VM before claiming support at that size. For release packaging and other test layers see [release](release.md) and [end-to-end testing](e2e-testing.md).

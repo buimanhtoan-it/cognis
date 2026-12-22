@@ -4,6 +4,15 @@ All notable changes to Cognis are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] — pending release
+
+- Fixed native VS Code MCP discovery. Start writes `.vscode/mcp.json` under `servers` and repairs the misplaced entry from 0.1.0 without moving other providers. Cursor and Kiro keep `mcpServers`.
+- Start now completes engine installation and workspace setup in one flow. Binary and model downloads stream to temporary files; cancellation or a checksum mismatch does not replace an existing asset.
+- Local editor hints remain enabled. Deep MCP analysis on save is now **opt-in** (`cognis.guardrails.analyzeOnSave`). Rapid saves coalesce and oversized documents skip live guardrails.
+- Concurrent queries reuse the graph for the same index generation, including empty graphs. The query owner shares one model slot with its retrieval engine; both the owner and the separate indexer can release their models while idle.
+- The planner rejects files above 4 MiB and plans exceeding a 64 MiB staging budget without publishing a partial generation. Large previously indexable batches can now be refused; exclude generated inputs or narrow the workspace instead of assuming the index is fresh.
+- Added a reproducible four-client Windows release benchmark. See [measurements and limitations](docs/performance.md); no 8 GiB certification or fixed RAM ceiling is claimed. No MCP tool was added or removed.
+
 ## [0.1.0] - 2026-10-29
 
 ### Added

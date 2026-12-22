@@ -1,83 +1,46 @@
-# Installation Guide
+# Install Cognis
 
-Cognis ships as an Apache-2.0 Rust engine (`cognis`) paired with a VS Code / Cursor extension (`cognis-mcp`). You can install prebuilt release artifacts or build everything from source.
+## Install a published version
 
-## System Requirements
+1. In VS Code, install [Cognis MCP from the Marketplace](https://marketplace.visualstudio.com/items?itemName=ToanBui.cognis-mcp), or run `code --install-extension ToanBui.cognis-mcp`. Use a VS Code release with native MCP support (1.102+ recommended); extension activation on older editors does not provide a native agent client. For Cursor, if your gallery does not list Cognis, install the matching VSIX from [GitHub Releases](https://github.com/buimanhtoan-it/cognis/releases) via **Extensions → … → Install from VSIX…**.
+2. Open the repository folder, select the Cognis sidebar and click **Start Cognis**. Provisioning downloads the matching engine and attempts to install the local model. The large model is separate from the VSIX. The workspace index lives at `.cognis/uckg.db`.
+3. After indexing, open the MCP host and try a known symbol. Restart the MCP client if it hasn't picked up the new configuration. See the [quickstart](quickstart.md).
 
-- **Supported OS / Architecture (managed prebuilt binaries):**
-  - Windows x64 (`x86_64-pc-windows-msvc`)
-  - macOS Apple Silicon (`aarch64-apple-darwin`)
-  - Linux x64 (`x86_64-unknown-linux-gnu`)
-- **Editors / MCP Hosts:** VS Code 1.85+, Cursor, Antigravity, Claude Code / Claude Desktop, Kiro
-- **Build-from-source prerequisites:** Git, stable [Rust toolchain](https://rustup.rs), and Node.js 20+ (for the VS Code / Cursor extension)
+Managed binaries: **Windows x64 (MSVC), Linux x64 (GNU), macOS Apple Silicon**. Users installing release artifacts don't need Rust, Node or Python. First managed setup needs network access. No 8 GiB hardware qualification has been performed; see [measured memory usage](performance.md).
 
-SQLite (with FTS5) is compiled directly into the `cognis` binary — no external database or runtime is required.
+## Build or test before publication
 
----
+Use stable Rust, a native C/C++ build toolchain, Git, and recent Node.js (22 LTS or newer recommended for extension packaging). From the repo root:
 
-## Option A — Install via VS Code / Cursor Extension (`.vsix`)
-
-1. Download `cognis-mcp-<version>.vsix` from [GitHub Releases](https://github.com/buimanhtoan-it/cognis/releases) (or package it locally via Option B).
-2. In VS Code or Cursor, open **Extensions** (`Ctrl+Shift+X` / `Cmd+Shift+X`) -> `...` menu -> **Install from VSIX...** and select the `.vsix` file.
-3. Open the **Cognis** view in the Activity Bar and click **Install engine**. The extension downloads the version-matched `cognis` binary and `bge-small-en-v1.5` ONNX semantic model assets, verifies their `.sha256` checksums, and stores them in editor global storage.
-4. Open any repository and run **Cognis: Set Up Workspace**.
-
----
-
-## Option B — Build from Source
-
-### 1. Build the `cognis` Rust binary
-
-```bash
-git clone https://github.com/buimanhtoan-it/cognis
-cd cognis
-
-# Standard build (lexical + structural + AST complexity + CSIA/CSAR; offline-friendly)
-cargo build --release -p cognis --bin cognis
-
-# Full release build with statically-linked ONNX Runtime for local semantic search
-cargo build --release -p cognis --bin cognis --features onnx-download
+```sh
+# Fast lexical / structural engine, no ONNX
+cargo build --locked --release -p cognis
+# Native release configuration: static ONNX Runtime and sqlite-vec
+cargo build --locked --release -p cognis --features release-full
 ```
 
-The resulting single multi-call binary is located at `target/release/cognis` (`target\release\cognis.exe` on Windows):
+On Windows use Visual Studio C++ Build Tools and `--target x86_64-pc-windows-msvc` with the second command (install the target with `rustup target add x86_64-pc-windows-msvc` if necessary). The binary is `target/release/cognis` for a native build, or `target/x86_64-pc-windows-msvc/release/cognis.exe` with the explicit Windows target. For semantic queries supply [the three model files](../assets/models/README.md); compiling ONNX does not install weights.
 
-- `cognis bootstrap .` — initializes `.cognis/`, runs a full index, and verifies health
-- `cognis mcpd` — starts the 12-tool MCP server on `stdio`
-- `cognis indexd --repo-root .` — watches files and updates the index incrementally
-
-To stage a release-ready stripped binary + `.sha256` sidecar under `dist/`:
-
-```bash
-cargo xtask dist --features onnx-download
-```
-
-### 2. Build and package the VS Code / Cursor extension
-
-```bash
+```sh
 cd apps/cognis-mcp
-npm install
+npm ci
+npm run lint
+npm test
 npm run package
 ```
 
-Install the generated `apps/cognis-mcp/cognis-mcp-0.1.0.vsix` in VS Code or Cursor. If using a custom source-built binary, set `cognis.binaryPath` in editor settings to the absolute path of `cognis` (`cognis.exe`). For local semantic embeddings on source builds, see [`assets/models/README.md`](../assets/models/README.md).
+Install the resulting VSIX from that directory. Before its GitHub tag exists the managed installer **cannot** download the new version from the default URL. Set `cognis.binaryPath` to the absolute path of the matching local binary. To test actual downloads instead, use a trusted staging mirror with the release filenames and checksum sidecars and set `cognis.binaryDownloadBaseUrl` and `cognis.modelDownloadBaseUrl`. Don't disable verification.
 
----
+## Verify, recover, uninstall
 
-## Verify Installation
+From the repository being indexed:
 
-From any repository root:
-
-```bash
+```sh
 cognis --version
-cognis bootstrap .
-cognis health
+cognis cli handshake
+cognis health --json
 ```
 
-A healthy workspace creates `.cognis/uckg.db`, prints `overall: ok`, and is immediately ready for MCP queries and real-time editor guardrails.
+Check the reported version, capabilities and index state. For CLI-only use start with `cognis bootstrap . --skip-embeddings`; vector search is not expected to return results then. For real semantic search run a full index **without** that flag using the release engine and configured model. If the panel says watching but returns old content after checkout, verify `indexd` is running, inspect the activity log and look up a changed symbol. See [diagnostics](observability.md) and [model troubleshooting](troubleshooting-huggingface.md).
 
----
-
-## Uninstalling
-
-- **In VS Code / Cursor:** Run **Cognis: Remove Everything (Prepare for Uninstall)** from the Command Palette to stop background daemons, clean `.cognis/`, remove Cognis MCP entries without touching unrelated MCP servers, and remove managed binaries — then uninstall the extension.
-- **CLI-only:** Delete the `cognis` binary and remove `.cognis/` inside indexed repositories. Your source code is never modified or deleted.
+Use **Pause** to suspend managed live operation. To uninstall, use the extension's removal command only if you intend to remove its local assets, index and MCP wiring. Back up any customized `.cognis/config.yaml` first; then uninstall the extension. For a manual install stop the processes you started and remove only the files you installed.

@@ -249,6 +249,22 @@ pub fn watch_loop_with<F>(
 where
     F: FnMut(&Path, &[PathBuf], &mut DaemonStatus),
 {
+    watch_loop_with_idle(repo_root, config, running, |root, paths, status| {
+        if let Some(paths) = paths {
+            on_batch(root, paths, status);
+        }
+    })
+}
+
+fn watch_loop_with_idle<F>(
+    repo_root: &Path,
+    config: &Config,
+    running: Arc<AtomicBool>,
+    mut handle: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path, Option<&[PathBuf]>, &mut DaemonStatus),
+{
     let status_path = resolve_status_path(repo_root);
 
     let mut status = DaemonStatus::starting();
@@ -292,14 +308,14 @@ where
                 }
                 if !changes.is_empty() {
                     let paths: Vec<PathBuf> = changes.into_iter().collect();
-                    on_batch(repo_root, &paths, &mut status);
+                    handle(repo_root, Some(&paths), &mut status);
                     write_status_file(&status_path, &status)?;
                     // Return to the idle "watching" snapshot.
                     status = DaemonStatus::watching();
                     write_status_file(&status_path, &status)?;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => handle(repo_root, None, &mut status),
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -324,8 +340,16 @@ pub fn watch_loop_indexing(
     running: Arc<AtomicBool>,
     pipeline: &mut IndexerPipeline,
 ) -> std::io::Result<()> {
-    watch_loop_with(repo_root, config, running, |root, paths, status| {
-        index_batch_into_status(pipeline, root, paths, status);
+    let mut last_idle_check = std::time::Instant::now();
+    watch_loop_with_idle(repo_root, config, running, |root, paths, status| {
+        if let Some(paths) = paths {
+            index_batch_into_status(pipeline, root, paths, status);
+        } else if last_idle_check.elapsed() >= Duration::from_secs(1) {
+            last_idle_check = std::time::Instant::now();
+            if pipeline.model_loaded() {
+                let _ = pipeline.try_idle_evict_model();
+            }
+        }
     })
 }
 

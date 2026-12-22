@@ -56,6 +56,10 @@ export interface DocumentGuardrailAnalysis {
   overallImpactScore?: number;
 }
 
+const MAX_LIVE_LINES = 5_000;
+const MAX_LIVE_CODE_UNITS = 256 * 1024;
+const MAX_CACHED_DOCUMENTS = 12;
+
 const SUPPORTED_LANGUAGE_IDS = new Set([
   "typescript",
   "typescriptreact",
@@ -685,11 +689,14 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
     };
   };
 
+  private disposed = false;
+  private analyzingSave = false;
+  private pendingSave?: { doc: vscode.TextDocument; version: number };
   private readonly cache = new Map<string, DocumentGuardrailAnalysis>();
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly disposables: vscode.Disposable[] = [];
 
-  constructor() {
+  constructor(private readonly callPatchTool = callMcpTool) {
     if (vscode.languages?.createDiagnosticCollection) {
       this.diagnostics = vscode.languages.createDiagnosticCollection("cognis");
       this.disposables.push(this.diagnostics);
@@ -704,6 +711,8 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
         vscode.workspace.onDidChangeTextDocument((e) => {
           if (this.shouldAnalyze(e.document)) {
             this.scheduleLocalAnalysis(e.document);
+          } else {
+            this.forgetDocument(e.document);
           }
         })
       );
@@ -711,7 +720,7 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
     if (vscode.workspace?.onDidSaveTextDocument) {
       this.disposables.push(
         vscode.workspace.onDidSaveTextDocument((doc) => {
-          if (this.shouldAnalyze(doc) && this.isAnalyzeOnSaveEnabled()) {
+          if (this.isAnalyzeOnSaveEnabled() && this.shouldAnalyze(doc)) {
             void this.analyzeDocumentWithMcp(doc);
           }
         })
@@ -722,6 +731,9 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
         vscode.workspace.onDidChangeConfiguration((e) => {
           if (e.affectsConfiguration("cognis.guardrails")) {
             if (!this.isGuardrailsEnabled()) {
+              this.pendingSave = undefined;
+              for (const timer of this.debounceTimers.values()) clearTimeout(timer);
+              this.debounceTimers.clear();
               this.cache.clear();
               this.diagnostics?.clear();
             } else {
@@ -750,14 +762,7 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
     if (vscode.workspace?.onDidCloseTextDocument) {
       this.disposables.push(
         vscode.workspace.onDidCloseTextDocument((doc) => {
-          const key = doc.uri.toString();
-          const timer = this.debounceTimers.get(key);
-          if (timer) {
-            clearTimeout(timer);
-            this.debounceTimers.delete(key);
-          }
-          this.cache.delete(key);
-          this.diagnostics?.delete(doc.uri);
+          this.forgetDocument(doc);
         })
       );
     }
@@ -790,18 +795,27 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
     return (
       vscode.workspace
         ?.getConfiguration?.("cognis")
-        ?.get<boolean>("guardrails.analyzeOnSave", true) ?? true
+        ?.get<boolean>("guardrails.analyzeOnSave", false) ?? false
     );
   }
 
   private shouldAnalyze(doc: vscode.TextDocument): boolean {
-    if (!this.isGuardrailsEnabled()) {
+    if (this.disposed || doc.isClosed || doc.uri.scheme !== "file" ||
+        !SUPPORTED_LANGUAGE_IDS.has(doc.languageId) || !this.isGuardrailsEnabled() ||
+        doc.lineCount > MAX_LIVE_LINES) {
       return false;
     }
-    if (doc.uri.scheme !== "file") {
-      return false;
-    }
-    return SUPPORTED_LANGUAGE_IDS.has(doc.languageId);
+    // positionAt clamps at EOF. No getText(), even for a single huge minified line.
+    return doc.offsetAt(doc.positionAt(Number.MAX_SAFE_INTEGER)) <= MAX_LIVE_CODE_UNITS;
+  }
+
+  private forgetDocument(doc: vscode.TextDocument): void {
+    const key = doc.uri.toString();
+    const timer = this.debounceTimers.get(key);
+    if (timer) clearTimeout(timer);
+    this.debounceTimers.delete(key);
+    if (this.pendingSave?.doc === doc) this.pendingSave = undefined;
+    if (this.cache.delete(key)) this.diagnostics?.delete(doc.uri);
   }
 
   private scheduleLocalAnalysis(doc: vscode.TextDocument): void {
@@ -812,19 +826,37 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
     }
     const timer = setTimeout(() => {
       this.debounceTimers.delete(key);
-      this.runLocalAnalysis(doc);
+      if (this.shouldAnalyze(doc)) this.runLocalAnalysis(doc);
     }, 250);
     this.debounceTimers.set(key, timer);
   }
 
-  private runLocalAnalysis(doc: vscode.TextDocument): DocumentGuardrailAnalysis {
+  private runLocalAnalysis(doc: vscode.TextDocument, refreshLenses = true): DocumentGuardrailAnalysis {
     const analysis = analyzeSourceLocally(doc.getText());
-    this.publishAnalysis(doc, analysis);
+    this.publishAnalysis(doc, analysis, refreshLenses);
     return analysis;
   }
 
   public async analyzeDocumentWithMcp(doc: vscode.TextDocument): Promise<void> {
-    const localAnalysis = this.runLocalAnalysis(doc);
+    if (!this.shouldAnalyze(doc) || !this.isAnalyzeOnSaveEnabled()) return;
+    this.pendingSave = { doc, version: doc.version };
+    if (this.analyzingSave) return;
+    this.analyzingSave = true;
+    try {
+      while (this.pendingSave) {
+        const next = this.pendingSave;
+        this.pendingSave = undefined;
+        if (this.shouldAnalyze(next.doc) && this.isAnalyzeOnSaveEnabled() &&
+            next.doc.version === next.version) {
+          await this.analyzeSavedVersion(next.doc, next.version);
+        }
+      }
+    } finally {
+      this.analyzingSave = false;
+    }
+  }
+
+  private async analyzeSavedVersion(doc: vscode.TextDocument, version: number): Promise<void> {
     const folder = getWorkspaceFolder();
     if (!folder || !isWorkspaceConfigured(folder.uri.fsPath)) {
       return;
@@ -835,16 +867,19 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
       return;
     }
 
-    const res = await callMcpTool(
+    const source = doc.getText();
+    const localAnalysis = analyzeSourceLocally(source);
+    const res = await this.callPatchTool(
       repoRoot,
       "analyze_patch_impact",
       {
         file_path: relPath,
-        new_content: doc.getText(),
+        new_content: source,
       },
       { timeoutMs: 5_000 }
     );
-    if (!res.ok || !res.result) {
+    if (!res.ok || !res.result || doc.version !== version ||
+        !this.shouldAnalyze(doc) || !this.isAnalyzeOnSaveEnabled()) {
       return;
     }
     const merged = parsePatchImpactMcpResult(res.result, localAnalysis);
@@ -853,9 +888,17 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
 
   private publishAnalysis(
     doc: vscode.TextDocument,
-    analysis: DocumentGuardrailAnalysis
+    analysis: DocumentGuardrailAnalysis,
+    refreshLenses = true
   ): void {
-    this.cache.set(doc.uri.toString(), analysis);
+    const key = doc.uri.toString();
+    this.cache.delete(key);
+    this.cache.set(key, analysis);
+    if (this.cache.size > MAX_CACHED_DOCUMENTS) {
+      const oldest = this.cache.keys().next().value!;
+      this.cache.delete(oldest);
+      this.diagnostics?.delete(vscode.Uri.parse(oldest));
+    }
 
     if (this.diagnostics) {
       const vscodeDiagnostics: vscode.Diagnostic[] = [];
@@ -892,8 +935,8 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
 
       this.diagnostics.set(doc.uri, vscodeDiagnostics);
     }
-    for (const listener of [...this.codeLensListeners]) {
-      listener();
+    if (refreshLenses) {
+      for (const listener of this.codeLensListeners) listener();
     }
   }
 
@@ -904,7 +947,7 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
       return [];
     }
     const analysis =
-      this.cache.get(document.uri.toString()) ?? this.runLocalAnalysis(document);
+      this.cache.get(document.uri.toString()) ?? this.runLocalAnalysis(document, false);
     const lenses: vscode.CodeLens[] = [];
 
     for (const fn of analysis.functions) {
@@ -934,6 +977,8 @@ export class CognisGuardrailController implements vscode.CodeLensProvider, vscod
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.pendingSave = undefined;
     for (const timer of this.debounceTimers.values()) {
       clearTimeout(timer);
     }

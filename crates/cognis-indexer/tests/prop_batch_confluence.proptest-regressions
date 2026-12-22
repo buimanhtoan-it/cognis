@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 51a651a4614bb95ab8b2c07d83074685b6f88014f9cc4af0c07e11fea437eefa # shrinks to tree = SourceTree { files: [SourceFileSpec { rel_path: "alpha.py", language: "python", body: Code([FunctionSpec { name: "emit", calls: [] }]) }, SourceFileSpec { rel_path: "alpha_1.py", language: "python", body: Code([FunctionSpec { name: "process", calls: [] }, FunctionSpec { name: "gamma", calls: [] }]) }, SourceFileSpec { rel_path: "alpha.go", language: "go", body: Code([FunctionSpec { name: "handler", calls: [] }, FunctionSpec { name: "beta", calls: [] }]) }, SourceFileSpec { rel_path: "alpha_3.go", language: "go", body: Code([FunctionSpec { name: "beta", calls: ["gamma"] }]) }] }, transitions = [Rename { file: 1 }, ValidToEmpty { file: 3 }], shuffle_seed = 2334695968031230306

@@ -122,13 +122,7 @@ fn serve_owned(owned: crate::OwnedWorkspace, host: &str, port: Option<u16>) -> E
         eprintln!("cognis-owner: acquired owner has no database handle");
         return ExitCode::FAILURE;
     };
-    let engine = match StoreEngine::from_open_database(db, SemanticWarmPolicy::from_env()) {
-        Ok(engine) => engine,
-        Err(err) => {
-            eprintln!("cognis-owner: failed to wrap workspace database: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let engine = StoreEngine::with_workspace_model(db, owned.config.clone(), owned.model.clone());
     let mut server = McpServer::new(engine);
     if let Ok(path) = std::env::var("COGNIS_AUDIT_LOG") {
         if !path.trim().is_empty() {
@@ -181,8 +175,29 @@ fn serve_owned(owned: crate::OwnedWorkspace, host: &str, port: Option<u16>) -> E
         .with_repo_identity(owned.identity().clone())
         .with_model_fingerprint(fingerprint);
 
-    let result = serve_listener_with(&server, listener, serve_cfg);
-    drop(owned);
+    let mut owned = owned;
+    let result = thread::scope(|scope| {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let server_ref = &server;
+        scope.spawn(move || {
+            let mut reported = owned.model_resident();
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stop_rx.recv_timeout(Duration::from_secs(1))
+            {
+                if owned.model_resident() && server_ref.in_flight_calls() == 0 {
+                    let _ = owned.try_idle_evict_model();
+                }
+                let resident = owned.model_resident();
+                if resident != reported {
+                    let _ = owned.write_status();
+                    reported = resident;
+                }
+            }
+        });
+        let result = serve_listener_with(&server, listener, serve_cfg);
+        drop(stop_tx);
+        result
+    });
     if let Err(err) = result {
         eprintln!("cognis-owner: http serve loop error: {err}");
         return ExitCode::FAILURE;

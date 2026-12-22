@@ -35,7 +35,7 @@ import {
   isCognisMcpConfiguredForRepo,
 } from "./mcpConfig";
 import { installManagedModel, isModelInstalled } from "./model";
-import { setLiveIndexing, setMcpEnabled } from "./state";
+import { isSyncPaused, setLiveIndexing, setMcpEnabled } from "./state";
 import type { TransitionPhase } from "./status";
 import { ensureWorkspaceConfigFresh } from "./workspace";
 import { runCli } from "./cli";
@@ -373,7 +373,7 @@ export interface ActivationManagerHooks {
 export class ActivationManager {
   currentPhase: TransitionPhase | undefined;
   private readonly hooks: ActivationManagerHooks;
-  private readonly transitioning = new Set<string>();
+  private readonly transitioning = new Map<string, number>();
   private readonly reconciler: WatcherEntryReconciler;
   private poll: { dispose(): void } | undefined;
 
@@ -390,12 +390,13 @@ export class ActivationManager {
         await disableMcpForWorkspace(root);
         setMcpEnabled(root, false);
       },
-      inTransition: (root) => this.transitioning.has(root),
+      // Pause stops writes, not reads of the last committed generation.
+      inTransition: (root) => this.transitioning.has(root) || isSyncPaused(root),
     });
   }
 
   async turnOn(repoRoot: string, signal: AbortSignal): Promise<ActivationStepResult[]> {
-    this.transitioning.add(repoRoot);
+    this.beginTransition(repoRoot);
     const host = createProductionActivationHost(repoRoot, signal, (phase) => {
       this.currentPhase = phase;
       this.hooks.onPhase?.(repoRoot, phase);
@@ -409,18 +410,20 @@ export class ActivationManager {
       return results;
     } finally {
       this.currentPhase = undefined;
-      this.transitioning.delete(repoRoot);
+      this.endTransition(repoRoot);
       this.hooks.onPhase?.(repoRoot, undefined);
     }
   }
 
   /** Mark a workspace as inside a transition so the reconciler stays idle. */
   beginTransition(repoRoot: string): void {
-    this.transitioning.add(repoRoot);
+    this.transitioning.set(repoRoot, (this.transitioning.get(repoRoot) ?? 0) + 1);
   }
 
   endTransition(repoRoot: string): void {
-    this.transitioning.delete(repoRoot);
+    const depth = this.transitioning.get(repoRoot) ?? 0;
+    if (depth <= 1) this.transitioning.delete(repoRoot);
+    else this.transitioning.set(repoRoot, depth - 1);
   }
 
   /** Start the watcher ⇔ entry reconciler for a workspace (poll ≤ 1 s). */

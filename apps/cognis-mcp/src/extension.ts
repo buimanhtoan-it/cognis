@@ -508,8 +508,8 @@ async function runSetupWorkspace(): Promise<void> {
     );
     if (result) {
       startHealthPolling();
-      await maybeRemindGitignore();
-      await reportSetupResult(result);
+      void maybeRemindGitignore().catch(err => trace.warn("gitignore", String(err)));
+      void reportSetupResult(result).catch(err => trace.warn("setup", String(err)));
     }
   } catch (err) {
     await showErrorGuidance(err, "Set Up Workspace");
@@ -608,9 +608,9 @@ async function runClearAndReindex(): Promise<void> {
  * Connect MCP: write the workspace ``mcp.json`` on disk for the current editor
  * and open it. Concrete wiring (no copy-paste guide) — see {@link connectMcp}.
  */
-async function runConnectMcp(): Promise<void> {
+async function runConnectMcp(silent = false): Promise<void> {
   try {
-    await connectMcp();
+    await connectMcp({ silent });
   } catch (err) {
     await showErrorGuidance(err, "Connect MCP");
   }
@@ -1105,7 +1105,21 @@ async function runInstallBackend(): Promise<void> {
  * message and halt — without deleting or modifying the user's source or the
  * local ``.cognis`` index (R6.5, R9.2).
  */
-async function runStartCognis(): Promise<void> {
+let startCognisInFlight: Promise<void> | undefined;
+
+function runStartCognis(): Promise<void> {
+  if (startCognisInFlight) return startCognisInFlight;
+  const root = getWorkspaceFolder()?.uri.fsPath;
+  // Setup writes MCP before the first index settles. Do not let the periodic
+  // reconciler remove that entry and force the native host to restart it.
+  if (root) activationManager?.beginTransition(root);
+  return startCognisInFlight = startCognisOnce().finally(() => {
+    if (root) activationManager?.endTransition(root);
+    startCognisInFlight = undefined;
+  });
+}
+
+async function startCognisOnce(): Promise<void> {
   const folder = getWorkspaceFolder();
   if (!folder) {
     await showErrorGuidance(
@@ -1131,9 +1145,12 @@ async function runStartCognis(): Promise<void> {
   // re-probes prerequisites (a plain `if` would let the type narrow to stale).
   const engineKnownMissing = (): boolean => backendAvailable === false;
   const engineReady = (): boolean => backendAvailable === true;
+  if (backendAvailable === undefined) {
+    await refreshPrerequisites();
+  }
   if (engineKnownMissing()) {
-    await runInstallBackend();
-    // runInstallBackend re-probes prerequisites and updates backendAvailable;
+    await runInstallBinaryBackend(false);
+    // The install re-probes prerequisites and updates backendAvailable;
     // if the engine still isn't runnable, stop before touching the workspace.
     if (!engineReady()) {
       stopEarly("the Cognis engine isn't installed.");
@@ -1163,7 +1180,7 @@ async function runStartCognis(): Promise<void> {
   }
 
   // 4. Connect MCP so the editor can reach the index (handles its own errors).
-  await runConnectMcp();
+  await runConnectMcp(true);
 
   await pollHealth();
 }
@@ -1173,7 +1190,7 @@ async function runStartCognis(): Promise<void> {
  * clear message when no binary is published for the platform or the
  * download/verification fails.
  */
-async function runInstallBinaryBackend(): Promise<void> {
+async function runInstallBinaryBackend(offerSetup = true): Promise<void> {
   try {
     const outcome = await withProgress("Cognis: Install backend", (p, t) =>
       installManagedBinary(p, t)
@@ -1210,6 +1227,8 @@ async function runInstallBinaryBackend(): Promise<void> {
       }
     }
 
+    // Start already has consent to proceed to setup; don't block it on a second prompt.
+    if (!offerSetup) return;
     const next = await vscode.window.showInformationMessage(
       `Cognis engine installed (${outcome.triple}) in ${formatElapsed(totalMs)}.${semanticNote} ` +
         "Set up this workspace now?",
@@ -1914,13 +1933,18 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
-  safeRegister("cognis.setupWorkspace", () => runSetupWorkspace());
+  async function withWorkspaceTransition(work: () => Promise<void>): Promise<void> {
+    const root = getWorkspaceFolder()?.uri.fsPath;
+    if (root) activationManager?.beginTransition(root);
+    try { await work(); } finally { if (root) activationManager?.endTransition(root); }
+  }
+  safeRegister("cognis.setupWorkspace", () => withWorkspaceTransition(runSetupWorkspace));
 
   // Unified_Control "Start Cognis" one-click flow, registered in the same
   // partial-failure-tolerant group as every other command (R1.6, R7.3).
   safeRegister("cognis.startCognis", () => runStartCognis());
 
-  safeRegister("cognis.repairSetup", () => runRepairSetup());
+  safeRegister("cognis.repairSetup", () => withWorkspaceTransition(runRepairSetup));
 
   safeRegister("cognis.clearAndReindex", () => runClearAndReindex());
 
@@ -1975,6 +1999,7 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
+  safeRegister("cognis.showStatus", () => panelProvider.reveal());
   safeRegister("cognis.openPanel", () => {
     panelProvider.reveal();
   });

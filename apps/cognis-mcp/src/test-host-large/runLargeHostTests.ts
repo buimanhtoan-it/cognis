@@ -255,9 +255,9 @@ function printDiagnostics(diagnosticsDir: string): void {
   console.log("===== end large-host diagnostics =====\n");
 }
 
-async function main(): Promise<void> {
+export async function runHostSuite(short = false): Promise<void> {
   const extensionDevelopmentPath = path.resolve(__dirname, "..", "..");
-  const extensionTestsPath = path.resolve(__dirname, "index.js");
+  const extensionTestsPath = path.resolve(__dirname, short ? "../test-host/index.js" : "index.js");
   const repoRoot = path.resolve(__dirname, "..", "..", "..", "..");
   const started = Date.now();
   const binaryPath = resolveCognisBinary(repoRoot);
@@ -285,7 +285,11 @@ async function main(): Promise<void> {
       fs.mkdirSync(dir, { recursive: true });
     }
 
-    corpus = copyTrackedCorpus(repoRoot, workspace);
+    if (short) {
+      fs.writeFileSync(path.join(workspace, "shipping.py"), "def shipping(weight):\n    return weight * 7\n");
+    } else {
+      corpus = copyTrackedCorpus(repoRoot, workspace);
+    }
     fs.mkdirSync(path.join(workspace, ".vscode"), { recursive: true });
     fs.writeFileSync(
       path.join(workspace, ".vscode", "settings.json"),
@@ -294,7 +298,6 @@ async function main(): Promise<void> {
           "cognis.autoManageOnActivate": false,
           "cognis.autoStartLiveIndexing": false,
           "cognis.autoIndexOnFileChange": false,
-          "cognis.mcpHost": "cursor",
           "cognis.mcpConfigScope": "workspace",
           "cognis.mcpWarmSemanticOnStartup": false,
         },
@@ -335,6 +338,7 @@ async function main(): Promise<void> {
         XDG_DATA_HOME: xdgDataDir,
         COGNIS_BINARY_PATH: binaryPath,
         COGNIS_DIAGNOSTICS_DIR: diagnosticsDir,
+        COGNIS_HOST_WORKSPACE: workspace,
         COGNIS_HOST_LARGE_WORKSPACE: workspace,
         COGNIS_HOST_LARGE_EXPECTED_FILES: String(corpus.files),
         COGNIS_MCP_WARM_SEMANTIC_ON_STARTUP: "0",
@@ -385,7 +389,7 @@ async function main(): Promise<void> {
   }
 }
 
-void main().catch((err) => {
+if (require.main === module) void runHostSuite().catch((err) => {
   console.error("Large-codebase host runner failed:", err);
   process.exitCode = 1;
 });

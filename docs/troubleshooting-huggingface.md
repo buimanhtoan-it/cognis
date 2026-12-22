@@ -33,4 +33,4 @@ When working completely offline without model weights, run:
 cognis bootstrap . --skip-embeddings
 ```
 
-All guardrail, complexity, blast-radius, FTS5 lexical, and call-graph tools operate at full speed.
+Lexical and graph queries can run without a model. Semantic search needs a compatible model and indexed vectors; there is no fixed latency guarantee.

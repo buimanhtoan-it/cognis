@@ -1,64 +1,33 @@
-# Release Guide
+# Maintainer release checklist
 
-This guide documents how maintainers cut a versioned Cognis release across the Rust workspace, GitHub Releases, and the VS Code / Cursor `.vsix` extension.
+Cognis ships one source version, a platform-independent VSIX, one engine binary per supported platform, and separate model assets. Managed installation resolves `releases/download/v<extension-version>/…`. A passing local build is not a published or cross-platform-tested release.
 
-## 1. Version Lockstep
+## 1. Prepare the candidate
 
-`[workspace.package].version` in the root `Cargo.toml` is the canonical version source of truth. Keep these files in exact lockstep:
+- Pick an unused version. Align `[workspace.package].version` in `Cargo.toml`, the workspace packages in `Cargo.lock`, and `apps/cognis-mcp/package.json` and its npm lockfile. From the extension directory `npm version <version> --no-git-tag-version` updates the two npm manifests. Update the root changelog; record the release date only when releasing.
+- Package version and MCP contract version are separate. Do not bump the latter for packaging-only changes. For contract changes update the Rust/TypeScript constants and parity fixtures together.
+- Run `npm audit` and `npm audit --omit=dev` separately in `apps/cognis-mcp`. Absence of runtime advisories is not clearance of the packaging toolchain: triage dev-only findings before releasing, especially before using publisher credentials. Do not force breaking transitive dependency changes without testing.
+- Review `git status --short`, including **untracked** benchmark scripts and regression seeds needed by the changes. Never include `.cognis/`, local editor profiles, release staging directories or private benchmark archives in a source commit. Do not overwrite an existing tag or its sidecars.
 
-- `Cargo.toml` (`[workspace.package].version`)
-- `apps/cognis-mcp/package.json` (`version`)
-- `apps/cognis-mcp/package-lock.json` (both root `version` fields)
-- `CHANGELOG.md`
+## 2. Verify from a clean checkout
 
-Also keep `CONTRACT_VERSION` (`crates/cognis-core/src/contract.rs`) and `EXPECTED_CONTRACT_VERSION` (`apps/cognis-mcp/src/contract.ts`) synchronized whenever CLI or MCP JSON schemas change.
+Use a shell without test-only `COGNIS_*` overrides. Run the Rust CI gates (`cargo fmt --all --check`, strict Clippy on all targets with and without sqlite-vec, and `cargo test --locked --workspace`). For Windows resource-limited builds use one Cargo job. Build and verify the artifact you will distribute, not an old binary in `dist/`:
 
-## 2. Run Pre-Release Verification Gates
-
-From the repository root (with test override env vars cleared):
-
-```powershell
-Remove-Item Env:\COGNIS_DB_PATH,Env:\COGNIS_MCP_FIXTURE,Env:\COGNIS_INDEXD_STATUS_PATH -ErrorAction SilentlyContinue
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --workspace
-cargo test --workspace
+```sh
+cargo xtask verify-release --target x86_64-pc-windows-msvc --features release-full --out dist/0.1.1
 ```
 
-From `apps/cognis-mcp`:
+Use the corresponding matrix target on Linux x64 and Apple Silicon. `verify-release` checks the sidecar and compares handshake, health and contract capabilities; it does not replace an actual semantic query. In a disposable repository set `COGNIS_ONNX_MODEL_DIR`, bootstrap without `--skip-embeddings`, then verify a known semantic hit over MCP. For the Windows load/typing regression see [performance](performance.md). The short eviction-interval test is not an 8 GiB qualification.
 
-```powershell
-npm ci
-npm run compile
-npm run lint
-npm test
-npm run package
-```
+From `apps/cognis-mcp` run `npm ci`, `npm run lint`, `npm test` and `npm run package`. Run `python ../../scripts/verify_vsix.py cognis-mcp-0.1.1.vsix --tag v0.1.1` (Python 3.11+, substitute the candidate version). Inspect `cognis-mcp-<version>.vsix` (a ZIP): it must contain the expected manifest and publisher, compiled `out/extension.js`, README, license and media, not sources, tests, simulator, models, databases or credentials. Install into an isolated editor profile for acceptance. Before the public tag exists use a local `cognis.binaryPath` or a trusted staging mirror; after publication verify the **normal Start flow without overrides**.
 
-## 3. Tag and Trigger GitHub Release
+## 3. Publish only after approval
 
-Once all Rust and TypeScript gates are green on `main`, push an annotated tag:
+1. Confirm a reviewed, clean commit, green CI for that commit, and the intended distribution channel. The GitHub workflow **publishes**, not just builds, on a pushed `v*` tag. Use the release workflow's manual Run workflow dispatch to rehearse the build, semantic smoke and VSIX checks on a branch without publishing. Do not push a tag for a rehearsal.
+2. Tag that exact commit `v<version>`. The tag must match the engine, extension and npm lockfile; it must not refer to a previous release. Push that tag only when ready to publish.
+3. [release.yml](../.github/workflows/release.yml) stages `release-full` binaries for Windows x64, Linux x64 and macOS arm64, plus the model files (`bge-small-en-v1.5-{model.onnx,tokenizer.json,pooling.json}`), the VSIX, and SHA-256 sidecars. Before uploading the GitHub Release it tests the shipped Linux engine with a semantic query and the packaged VSIX in a fresh and reopened Windows VS Code profile using native MCP invocation. Neither rehearsal proves a public Marketplace download; after releasing GitHub assets, verify the default download path before authorizing Marketplace publication. The VSIX is attached automatically. It does **not** publish to the VS Code Marketplace or Open VSX.
+4. Check release asset names and sidecars, the license notices for all distributed components, and Start from the released VSIX on a clean profile **without** mirrors. For Microsoft Marketplace, upload that already-tested VSIX in [publisher management](https://marketplace.visualstudio.com/manage); do not rebuild a different archive. After propagation, repeat the fresh-profile test installing `ToanBui.cognis-mcp` by ID and confirm the installed version. Open VSX is a separate publisher and registry; until a listing exists, direct Cursor users to the same release VSIX. Do not store tokens in this repo.
 
-```bash
-git tag -a v0.1.0 -m "Release v0.1.0"
-git push origin v0.1.0
-```
+## If something fails
 
-`.github/workflows/release.yml` automatically:
-
-1. Builds self-contained platform binaries (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) via `cargo xtask verify-release --features release-full` with `.sha256` sidecars.
-2. Provisions checksum-verified `bge-small-en-v1.5` ONNX semantic model assets (`model.onnx`, `tokenizer.json`, `pooling.json` + `.sha256` sidecars).
-3. Runs an end-to-end semantic MCP smoke gate against the compiled release binary.
-4. Publishes the GitHub Release assets consumed by the extension's managed **Install engine** flow.
-
-## 4. Attach / Publish the VSIX
-
-Upload the verified `apps/cognis-mcp/cognis-mcp-<version>.vsix` artifact to the GitHub Release (and/or publish to the VS Code Marketplace / Open VSX Registry).
-
-## 5. Rollback Procedure
-
-If a post-release defect is discovered:
-
-1. Mark the affected GitHub Release as **Pre-release** (or retract broken assets).
-2. Land the fix with a regression test on `main`.
-3. Bump the patch version (`0.1.x`), rerun all gates in Section 2, and push a new annotated tag.
+Before publication, fix the candidate and rerun the relevant gates. After publication, flag the affected release for users and ship a **new patch version** rather than replacing assets at the same URL. To roll back locally, install a known-good matching VSIX/engine pair and back up any customized `.cognis/config.yaml` before rebuilding its index.

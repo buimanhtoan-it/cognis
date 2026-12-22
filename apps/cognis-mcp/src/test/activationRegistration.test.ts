@@ -529,6 +529,7 @@ function handshakeResult(
  */
 const EXPECTED_COMMANDS = [
   "cognis.toggle",
+  "cognis.showStatus",
   "cognis.showOutput",
   "cognis.showDiagnostics",
   "cognis.setupWorkspace",

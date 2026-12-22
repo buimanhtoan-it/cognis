@@ -89,7 +89,7 @@ pub struct OwnedWorkspace {
     query: Option<QueryListener>,
     missing_indexes: Vec<String>,
     pending_vector_count: usize,
-    model: ModelSlot,
+    model: Arc<ModelSlot>,
     config: Config,
     idle_evict_after: Duration,
     in_flight_tools: Arc<AtomicUsize>,
@@ -202,7 +202,7 @@ impl OwnedWorkspace {
                 .ok()
             })
             .map(|count| count.max(0) as usize)
-            .unwrap_or(self.pending_vector_count)
+            .unwrap_or(self.pending_vector_count.max(1)) // Unknown queue state: do not evict.
     }
 
     fn owner_status(&self) -> OwnerStatus {
@@ -524,7 +524,7 @@ fn acquire_resources(
     let missing_indexes = db.missing_required_indexes()?;
     let cooldown = failure_cooldown_from_env();
     let idle_evict_after = Duration::from_secs(config.owner.idle_evict_after_s.max(1));
-    let model = ModelSlot::empty();
+    let model = Arc::new(ModelSlot::empty());
     if policy.is_eager() {
         let _ = model.warm_with(cooldown, || cognis_embed::build_embedder(&config));
     }

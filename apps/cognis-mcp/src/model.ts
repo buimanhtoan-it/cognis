@@ -5,9 +5,8 @@ import * as vscode from "vscode";
 import { getOutputChannel } from "./cli";
 import {
   assetDownloadUrl,
-  parseSha256Sidecar,
+  installReleaseAsset,
   releaseAssetBaseUrl,
-  sha256Hex,
 } from "./binary";
 
 /**
@@ -103,16 +102,6 @@ export interface ModelFetchDeps {
   download: (url: string) => Promise<ModelDownloadResponse>;
 }
 
-async function defaultDownload(url: string): Promise<ModelDownloadResponse> {
-  try {
-    const res = await fetch(url, { redirect: "follow" });
-    const body = Buffer.from(await res.arrayBuffer());
-    return { ok: res.ok, status: res.status, body };
-  } catch {
-    return { ok: false, status: 0, body: Buffer.alloc(0) };
-  }
-}
-
 export class ModelInstallError extends Error {
   readonly userMessage: string;
   constructor(userMessage: string) {
@@ -140,7 +129,6 @@ export async function installManagedModel(
   token: vscode.CancellationToken,
   deps?: Partial<ModelFetchDeps>
 ): Promise<ModelInstallOutcome> {
-  const download = deps?.download ?? defaultDownload;
   const channel = getOutputChannel();
   const version = expectedVersion;
   if (!version) {
@@ -173,32 +161,15 @@ export async function installManagedModel(
     const asset = modelAssetName(localFile);
     progress.report({ message: `Downloading semantic model — ${localFile}…` });
 
-    const fileResp = await download(assetDownloadUrl(baseUrl, asset));
-    if (!fileResp.ok) {
-      throw classifyModelFetchFailure(fileResp.status, asset, version);
-    }
-    const sumResp = await download(assetDownloadUrl(baseUrl, `${asset}.sha256`));
-    if (!sumResp.ok) {
-      throw classifyModelFetchFailure(sumResp.status, `${asset}.sha256`, version);
-    }
-    const expected = parseSha256Sidecar(sumResp.body.toString("utf8"));
-    const actual = sha256Hex(fileResp.body);
-    if (!expected || actual !== expected) {
-      channel.appendLine(
-        `[model] checksum mismatch for ${asset}: expected=${expected ?? "<none>"} actual=${actual}`
-      );
-      throw new ModelInstallError(
-        `The downloaded semantic-model file ${localFile} failed its checksum verification and was not installed. ` +
-          "Try again; if it persists, report it."
-      );
-    }
-
     const dest = path.join(dir, localFile);
-    const tmp = `${dest}.download`;
-    fs.writeFileSync(tmp, fileResp.body);
-    fs.renameSync(tmp, dest);
-    totalBytes += fileResp.body.length;
-    channel.appendLine(`[model] installed ${localFile} (${fileResp.body.length} bytes)`);
+    const bytes = await installReleaseAsset({
+      url: assetDownloadUrl(baseUrl, asset), dest, token, download: deps?.download,
+      fetchError: (status, url) => classifyModelFetchFailure(status, url.endsWith(".sha256") ? `${asset}.sha256` : asset, version),
+      checksumError: () => new ModelInstallError(`The downloaded semantic-model file ${localFile} failed its checksum verification and was not installed.`),
+      publish: tmp => fs.renameSync(tmp, dest),
+    });
+    totalBytes += bytes;
+    channel.appendLine(`[model] installed ${localFile} (${bytes} bytes)`);
   }
 
   channel.appendLine(`[model] semantic model ready at ${dir} (${totalBytes} bytes)`);

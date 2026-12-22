@@ -46,6 +46,14 @@ const MODEL_DIR_ENV: &str = "COGNIS_ONNX_MODEL_DIR";
 /// Hard cap on tokens per sequence (bge-small's positional limit is 512).
 const MAX_SEQ_LEN: usize = 512;
 
+/// Upper bound for short-text batches, independent of the caller's batch size.
+const MAX_BATCH_SIZE: usize = 32;
+
+/// Bound the quadratic attention geometry, not just the number of documents.
+/// At 512 tokens this admits four sequences, versus 32 for short inputs.
+/// This limits B * S^2 per attention head; it is not a process-wide RAM cap.
+const MAX_ATTENTION_CELLS: usize = 4 * MAX_SEQ_LEN * MAX_SEQ_LEN;
+
 /// How token embeddings are reduced to one sentence vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pooling {
@@ -123,6 +131,18 @@ pub struct OnnxEmbedder {
     pooling: PoolingConfig,
 }
 
+fn trace_session(event: &str) {
+    if std::env::var_os("COGNIS_TRACE_RESOURCES").is_some() {
+        eprintln!("cognis-resource: onnx {event}");
+    }
+}
+
+impl Drop for OnnxEmbedder {
+    fn drop(&mut self) {
+        trace_session("drop");
+    }
+}
+
 impl std::fmt::Debug for OnnxEmbedder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OnnxEmbedder")
@@ -161,13 +181,23 @@ impl OnnxEmbedder {
             .map_err(ort_err)?
             .with_intra_threads(1)
             .map_err(ort_err)?
+            // Input shapes vary with text length. Do not retain high-water
+            // attention buffers in a CPU arena or cached memory patterns.
+            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+            .map_err(ort_err)?
+            .with_memory_pattern(false)
+            .map_err(ort_err)?
             .commit_from_file(&model_path)
             .map_err(ort_err)?;
 
-        let tokenizer = Tokenizer::from_file(&tok_path)
+        let mut tokenizer = Tokenizer::from_file(&tok_path)
             .map_err(|e| CognisError::Model(format!("onnx-local: tokenizer load: {e}")))?;
+        // Padding is applied only after the memory-bounded inference group is
+        // selected; a long document must not pad every short document to 512.
+        tokenizer.with_padding(None);
 
         let pooling = load_pooling(&dir.join(POOLING_FILE));
+        trace_session("ready");
 
         Ok(Self {
             session: Mutex::new(session),
@@ -177,54 +207,86 @@ impl OnnxEmbedder {
         })
     }
 
-    /// Tokenize `texts` into padded `(input_ids, attention_mask, token_type_ids)`
-    /// flat `i64` buffers plus the batch geometry `(batch, seq_len)`.
-    fn tokenize(&self, texts: &[String]) -> Result<TokenizedBatch> {
-        let inputs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let encodings = self
-            .tokenizer
-            .encode_batch(inputs, true)
-            .map_err(|e| CognisError::Model(format!("onnx-local: tokenize: {e}")))?;
-
-        let batch = encodings.len();
-        let seq = encodings
+    /// Encode one document at a time and keep only the model's input prefix.
+    /// Do not retain full token strings, offsets, or overflow encodings for an
+    /// entire batch. Keep the original first-512-token truncation semantics.
+    fn tokenize(&self, texts: &[String]) -> Result<Vec<TokenizedText>> {
+        texts
             .iter()
-            .map(tokenizers::Encoding::len)
-            .max()
-            .unwrap_or(0)
-            .min(MAX_SEQ_LEN);
-
-        let mut ids = vec![0i64; batch * seq];
-        let mut mask = vec![0i64; batch * seq];
-        let mut types = vec![0i64; batch * seq];
-        for (b, enc) in encodings.iter().enumerate() {
-            let e_ids = enc.get_ids();
-            let e_mask = enc.get_attention_mask();
-            let e_types = enc.get_type_ids();
-            let n = e_ids.len().min(seq);
-            for j in 0..n {
-                let idx = b * seq + j;
-                ids[idx] = i64::from(e_ids[j]);
-                mask[idx] = i64::from(e_mask[j]);
-                types[idx] = i64::from(e_types[j]);
-            }
-        }
-        Ok(TokenizedBatch {
-            ids,
-            mask,
-            types,
-            batch,
-            seq,
-        })
+            .map(|text| {
+                let encoding = self
+                    .tokenizer
+                    .encode_fast(text.as_str(), true)
+                    .map_err(|e| CognisError::Model(format!("onnx-local: tokenize: {e}")))?;
+                let len = encoding.len().min(MAX_SEQ_LEN);
+                Ok(TokenizedText {
+                    ids: encoding.get_ids()[..len]
+                        .iter()
+                        .map(|&id| i64::from(id))
+                        .collect(),
+                    mask: encoding.get_attention_mask()[..len]
+                        .iter()
+                        .map(|&mask| i64::from(mask))
+                        .collect(),
+                    types: encoding.get_type_ids()[..len]
+                        .iter()
+                        .map(|&kind| i64::from(kind))
+                        .collect(),
+                })
+            })
+            .collect()
     }
 }
 
+struct TokenizedText {
+    ids: Vec<i64>,
+    mask: Vec<i64>,
+    types: Vec<i64>,
+}
+
+/// Padded tensors for just one attention-budgeted inference call.
 struct TokenizedBatch {
     ids: Vec<i64>,
     mask: Vec<i64>,
     types: Vec<i64>,
     batch: usize,
     seq: usize,
+}
+
+impl TokenizedBatch {
+    fn from_texts(texts: &[TokenizedText]) -> Self {
+        let batch = texts.len();
+        let seq = texts.iter().map(|text| text.ids.len()).max().unwrap_or(0);
+        let mut out = Self {
+            ids: vec![0; batch * seq],
+            mask: vec![0; batch * seq],
+            types: vec![0; batch * seq],
+            batch,
+            seq,
+        };
+        for (b, text) in texts.iter().enumerate() {
+            let range = b * seq..b * seq + text.ids.len();
+            out.ids[range.clone()].copy_from_slice(&text.ids);
+            out.mask[range.clone()].copy_from_slice(&text.mask);
+            out.types[range].copy_from_slice(&text.types);
+        }
+        out
+    }
+}
+
+/// Long documents reduce the allowed batch before any attention allocation.
+fn attention_batch_len(texts: &[TokenizedText]) -> usize {
+    let mut seq = 0;
+    let mut len = 0;
+    for text in texts.iter().take(MAX_BATCH_SIZE) {
+        let next_seq = seq.max(text.ids.len());
+        if (len + 1) * next_seq * next_seq > MAX_ATTENTION_CELLS {
+            break;
+        }
+        seq = next_seq;
+        len += 1;
+    }
+    len
 }
 
 impl Embedder for OnnxEmbedder {
@@ -239,13 +301,29 @@ impl Embedder for OnnxEmbedder {
     }
 
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
+        embed_in_batches(texts, |chunk| self.embed_sub_batch(chunk))
+    }
+}
+
+impl OnnxEmbedder {
+    /// Keep compact tokens for at most 32 texts, then adapt inference groups
+    /// to their actual padded sequence lengths without reordering results.
+    fn embed_sub_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let tokens = self.tokenize(texts)?;
+        let mut remaining = tokens.as_slice();
+        let mut result = Vec::with_capacity(texts.len());
+        while !remaining.is_empty() {
+            let len = attention_batch_len(remaining);
+            let (group, rest) = remaining.split_at(len);
+            result.extend(self.infer(&TokenizedBatch::from_texts(group))?);
+            remaining = rest;
         }
-        let tb = self.tokenize(texts)?;
+        Ok(result)
+    }
+
+    fn infer(&self, tb: &TokenizedBatch) -> Result<Vec<Vec<f32>>> {
         if tb.seq == 0 {
-            // Degenerate: nothing to embed — return zero vectors of the right dim.
-            return Ok(texts.iter().map(|_| vec![0.0_f32; self.dim]).collect());
+            return Ok((0..tb.batch).map(|_| vec![0.0_f32; self.dim]).collect());
         }
         let shape = [tb.batch, tb.seq];
 
@@ -253,40 +331,43 @@ impl Embedder for OnnxEmbedder {
         let a_mask = TensorRef::from_array_view((shape, tb.mask.as_slice())).map_err(ort_err)?;
         let a_types = TensorRef::from_array_view((shape, tb.types.as_slice())).map_err(ort_err)?;
 
-        let (out_shape, hidden) = {
-            let mut session = self
-                .session
-                .lock()
-                .map_err(|_| CognisError::Model("onnx-local: session lock poisoned".into()))?;
-            let outputs = session
-                .run(ort::inputs![
-                    "input_ids" => a_ids,
-                    "attention_mask" => a_mask,
-                    "token_type_ids" => a_types,
-                ])
-                .map_err(ort_err)?;
-            let (shape, data) = outputs["last_hidden_state"]
-                .try_extract_tensor::<f32>()
-                .map_err(ort_err)?;
-            // Copy out of the session-owned buffer so the lock can drop.
-            (shape.to_vec(), data.to_vec())
-        };
+        // Serialize inference across concurrent callers; pool directly from
+        // the borrowed ORT output while the session lock is held.
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| CognisError::Model("onnx-local: session lock poisoned".into()))?;
+        let outputs = session
+            .run(ort::inputs![
+                "input_ids" => a_ids,
+                "attention_mask" => a_mask,
+                "token_type_ids" => a_types,
+            ])
+            .map_err(ort_err)?;
+        let (out_shape, hidden) = outputs["last_hidden_state"]
+            .try_extract_tensor::<f32>()
+            .map_err(ort_err)?;
 
-        // last_hidden_state: [batch, seq, hidden]
+        // last_hidden_state: [batch, seq, hidden]. Validate all dimensions
+        // before slicing a borrowed tensor, including its flattened length.
         if out_shape.len() != 3 {
             return Err(CognisError::Model(format!(
                 "onnx-local: expected rank-3 last_hidden_state, got shape {out_shape:?}"
             )));
         }
-        let h = out_shape[2] as usize;
-        if h != self.dim {
+        if out_shape[0] != tb.batch as i64
+            || out_shape[1] != tb.seq as i64
+            || out_shape[2] != self.dim as i64
+            || hidden.len() != tb.batch * tb.seq * self.dim
+        {
             return Err(CognisError::Model(format!(
-                "onnx-local: model hidden size {h} != configured embedder.dim {}; \
+                "onnx-local: expected last_hidden_state [{}, {}, {}], got {out_shape:?}; \
                  reconcile embedder.dim with the model",
-                self.dim
+                tb.batch, tb.seq, self.dim
             )));
         }
-        let seq = out_shape[1] as usize;
+        let h = self.dim;
+        let seq = tb.seq;
 
         let mut result = Vec::with_capacity(tb.batch);
         for b in 0..tb.batch {
@@ -307,6 +388,18 @@ impl Embedder for OnnxEmbedder {
         }
         Ok(result)
     }
+}
+
+/// Apply the same bounded path to every batch while preserving input order.
+fn embed_in_batches(
+    texts: &[String],
+    mut embed: impl FnMut(&[String]) -> Result<Vec<Vec<f32>>>,
+) -> Result<Vec<Vec<f32>>> {
+    let mut result = Vec::with_capacity(texts.len());
+    for chunk in texts.chunks(MAX_BATCH_SIZE) {
+        result.extend(embed(chunk)?);
+    }
+    Ok(result)
 }
 
 /// Attention-mask-weighted mean over the `seq` token vectors of one sequence.
@@ -367,6 +460,101 @@ fn load_pooling(path: &Path) -> PoolingConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tokenized_lengths(lengths: &[usize]) -> Vec<TokenizedText> {
+        lengths
+            .iter()
+            .map(|&len| TokenizedText {
+                ids: vec![1; len],
+                mask: vec![1; len],
+                types: vec![0; len],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn attention_budget_adapts_to_sequence_length() {
+        for seq in [0, 1, 16, 128, 256, MAX_SEQ_LEN] {
+            let texts = tokenized_lengths(&[seq; MAX_BATCH_SIZE]);
+            let len = attention_batch_len(&texts);
+            assert!(len > 0 && len <= MAX_BATCH_SIZE);
+            assert!(len * seq * seq <= MAX_ATTENTION_CELLS);
+            if len < MAX_BATCH_SIZE {
+                assert!((len + 1) * seq * seq > MAX_ATTENTION_CELLS);
+            }
+        }
+        assert_eq!(attention_batch_len(&[]), 0);
+        assert_eq!(
+            attention_batch_len(&tokenized_lengths(&[MAX_SEQ_LEN; MAX_BATCH_SIZE])),
+            4
+        );
+    }
+
+    #[test]
+    fn mixed_lengths_split_before_budget_is_exceeded() {
+        let texts = tokenized_lengths(&[8, 8, 512, 512, 512, 8]);
+        let len = attention_batch_len(&texts);
+        assert_eq!(len, 4);
+        let first = TokenizedBatch::from_texts(&texts[..len]);
+        assert_eq!((first.batch, first.seq), (4, 512));
+        assert!(first.batch * first.seq * first.seq <= MAX_ATTENTION_CELLS);
+        assert_eq!(attention_batch_len(&texts[len..]), 2);
+    }
+
+    #[test]
+    fn inference_padding_preserves_tokens_and_masks() {
+        let texts = tokenized_lengths(&[2, 4, 0]);
+        let batch = TokenizedBatch::from_texts(&texts);
+        assert_eq!((batch.batch, batch.seq), (3, 4));
+        assert_eq!(batch.ids, vec![1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(batch.mask, batch.ids);
+        assert_eq!(batch.types, vec![0; 12]);
+    }
+
+    #[test]
+    fn batching_caps_inference_size_and_preserves_order() {
+        // Includes the 1,749-symbol workload that exhausted attention buffers
+        // in the benchmark, exact boundaries, and a final partial batch.
+        for len in [0, 1, 31, 32, 33, 64, 65, 1_749] {
+            let texts: Vec<String> = (0..len).map(|i| i.to_string()).collect();
+            let mut sizes = Vec::new();
+            let got = embed_in_batches(&texts, |chunk| {
+                assert!(!chunk.is_empty());
+                assert!(chunk.len() <= MAX_BATCH_SIZE);
+                sizes.push(chunk.len());
+                Ok(chunk
+                    .iter()
+                    .map(|text| vec![text.parse::<f32>().unwrap()])
+                    .collect())
+            })
+            .unwrap();
+
+            let expected_sizes: Vec<usize> = (0..len)
+                .step_by(MAX_BATCH_SIZE)
+                .map(|start| (len - start).min(MAX_BATCH_SIZE))
+                .collect();
+            assert_eq!(sizes, expected_sizes, "batch sizes for {len} texts");
+            let expected: Vec<Vec<f32>> = (0..len).map(|i| vec![i as f32]).collect();
+            assert_eq!(got, expected, "embedding order for {len} texts");
+        }
+    }
+
+    #[test]
+    fn batching_propagates_error_without_running_later_chunks() {
+        let texts = vec![String::from("text"); MAX_BATCH_SIZE * 3];
+        let mut calls = 0;
+        let result = embed_in_batches(&texts, |chunk| {
+            calls += 1;
+            if calls == 2 {
+                return Err(CognisError::Model("inference failed".into()));
+            }
+            Ok(vec![vec![1.0]; chunk.len()])
+        });
+        assert_eq!(calls, 2);
+        assert!(
+            matches!(result, Err(CognisError::Model(message)) if message == "inference failed")
+        );
+    }
 
     #[test]
     fn resolve_model_dir_uses_model_leaf() {

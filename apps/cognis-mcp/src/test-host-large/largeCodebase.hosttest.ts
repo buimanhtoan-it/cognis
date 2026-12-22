@@ -278,36 +278,32 @@ suite("Practical large-codebase: real VS Code + real Cognis repository corpus", 
       if (owner?.lastError) {
         throw new Error(`owner reported ${owner.lastError}`);
       }
-      return owner?.phase === "watching" &&
-        owner.active === true &&
-        owner.progressPercent === 100 &&
-        owner.pendingCount === 0 &&
-        owner.inflightCount === 0 &&
-        typeof owner.sourceGeneration === "number" &&
-        owner.sourceGeneration > 0 &&
-        isAlive(owner.pid)
-        ? owner
+      // Setup starts indexd. The query owner may not exist until the first MCP client.
+      return status?.phase === "watching" &&
+        status.active === true &&
+        status.progress_percent === 100 &&
+        status.pending_count === 0 &&
+        status.inflight_count === 0 &&
+        isAlive(status.pid)
+        ? status
         : undefined;
     }, 600_000);
     assert.ok(
       settled,
-      `cold setup did not reach authoritative owner watching/100/settled/live state` +
+      `cold setup did not reach indexd watching/100/settled/live state` +
         `${commandError ? `; command error=${String(commandError)}` : ""}\n` +
         `ownerStatus=${JSON.stringify(readOwnerStatus(workspace))}\n` +
         `indexdStatus=${JSON.stringify(readStatus(workspace))}\n${diagnosticsTail()}`
     );
 
     const configPath = path.join(workspace, ".cognis", "config.yaml");
-    const mcpPath = path.join(workspace, ".cursor", "mcp.json");
+    const mcpPath = path.join(workspace, ".vscode", "mcp.json");
     const dbPath = path.join(workspace, ".cognis", "uckg.db");
     assert.ok(fs.existsSync(configPath), "real setup did not create config.yaml");
     assert.ok(fs.existsSync(mcpPath), "real setup did not write workspace mcp.json");
     assert.ok(fs.existsSync(dbPath), "real indexd did not create uckg.db");
     console.log(
-      `[large-host] cold setup/index settled in ${(
-        (Date.now() - coldStarted) /
-        1000
-      ).toFixed(1)}s (owner pid=${settled.pid}, generation=${settled.sourceGeneration})`
+      `[large-host] cold setup/index settled in ${((Date.now() - coldStarted) / 1000).toFixed(1)}s (indexd pid=${settled.pid})`
     );
 
     const health = spawnSync(binary, ["cli", "--repo-root", workspace, "health", "--json"], {
@@ -330,8 +326,17 @@ suite("Practical large-codebase: real VS Code + real Cognis repository corpus", 
     );
     console.log(`[large-host] UCKG contains ${symbolCount} symbols`);
 
-    const mcp = new LiveMcpClient(binary, workspace, dbPath);
+    // Own the query daemon explicitly so sandbox teardown cannot leave a detached process.
+    const queryOwner = spawn(binary, ["owner", "--repo-root", workspace], {
+      cwd: workspace, env: isolatedEnv(workspace, dbPath), stdio: "ignore",
+    });
+    let mcp: LiveMcpClient | undefined;
     try {
+      assert.ok(await waitFor(() => {
+        if (queryOwner.exitCode !== null) throw new Error(`owner exited: ${queryOwner.exitCode}`);
+        return fs.existsSync(path.join(workspace, ".cognis", "mcpd.endpoint")) ? true : undefined;
+      }, 30_000), "owner did not advertise an endpoint");
+      mcp = new LiveMcpClient(binary, workspace, dbPath);
       const initialized = await mcp.request("initialize", {});
       assert.equal(initialized.result?.contractVersion, 1, JSON.stringify(initialized));
       mcp.notify("notifications/initialized");
@@ -347,6 +352,7 @@ suite("Practical large-codebase: real VS Code + real Cognis repository corpus", 
         "crates/cognis-store/src/lib.rs"
       );
       assert.ok(database, `exact Database hit missing: ${JSON.stringify(databaseResponse)}`);
+      assert.ok(Number(databaseResponse.source_generation) > 0, "search must pin a published generation");
 
       const pipelineResponse = await mcp.call("symbol_search", {
         query: "IndexerPipeline",
@@ -415,7 +421,13 @@ suite("Practical large-codebase: real VS Code + real Cognis repository corpus", 
           "CognisPanelProvider, symbol_lookup, from_env -> from_env_value"
       );
     } finally {
-      await mcp.close();
+      try {
+        await mcp?.close();
+      } finally {
+        queryOwner.kill();
+        assert.ok(await waitFor(() => !isAlive(queryOwner.pid) || undefined, 10_000, 100),
+          "sandbox query owner did not stop");
+      }
     }
     const traced = await waitFor(() => {
       const found = diagnosticsTail()
@@ -438,10 +450,7 @@ suite("Practical large-codebase: real VS Code + real Cognis repository corpus", 
     const workspacePid = settled.pid;
     await vscode.commands.executeCommand("cognis.cancelIndexing");
     const cancelled = await waitFor(() => {
-      const owner = readOwnerStatus(workspace);
-      return owner?.active === false || owner?.phase === "stopped"
-        ? true
-        : undefined;
+      return !isAlive(workspacePid) ? true : undefined;
     }, 10_000, 200);
     assert.ok(
       cancelled,
